@@ -21,11 +21,14 @@ import top.wcpe.taboolib.ioc.gradle.analysis.BytecodeAnalysisIndex
 import top.wcpe.taboolib.ioc.gradle.analysis.BytecodeBeanIndexBuilder
 import top.wcpe.taboolib.ioc.gradle.analysis.ClassIndexEntry
 import top.wcpe.taboolib.ioc.gradle.analysis.CollectedMethodInfo
+import top.wcpe.taboolib.ioc.gradle.analysis.ConstructorMetadata
+import top.wcpe.taboolib.ioc.gradle.analysis.ConditionDescriptor
 import top.wcpe.taboolib.ioc.gradle.analysis.CycleDependencyDetector
 import top.wcpe.taboolib.ioc.gradle.analysis.DiagnosticSeverity
 import top.wcpe.taboolib.ioc.gradle.analysis.FieldInfo
 import top.wcpe.taboolib.ioc.gradle.analysis.InjectionPointDefinition
 import top.wcpe.taboolib.ioc.gradle.analysis.InjectionPointKind
+import top.wcpe.taboolib.ioc.gradle.analysis.StaticAnalysisReport
 import top.wcpe.taboolib.ioc.gradle.analysis.StaticDiagnosisEngine
 import top.wcpe.taboolib.ioc.gradle.analysis.TypeAliasDefinition
 
@@ -803,10 +806,34 @@ class StaticEngineFixesUnitTest {
         componentScans = emptyList(),
     )
 
+    /** 不带 `manualBeans` 声明的基线分析，用于给「声明后必须放行」类断言做前置对照。 */
+    private fun analyze(
+        beans: List<BeanDefinition>,
+        injections: List<InjectionPointDefinition>,
+        classIndex: List<ClassIndexEntry>,
+    ) = StaticDiagnosisEngine.analyze(":plugin", index(beans, injections, classIndex))
+
+    /**
+     * 断言「该输入确实产出了 ERROR 级 missing-bean」。
+     *
+     * 这是「声明后不再报错」这类**否定式**断言的前置对照：若夹具失效或引擎不再走到缺失判定，
+     * 否定式断言会退化成恒真，测试静默失去区分能力。先钉住基线，再断言声明的效果。
+     */
+    private fun assertMissingBean(
+        report: StaticAnalysisReport,
+        message: String,
+    ) {
+        assertTrue(
+            report.diagnostics.any { it.rule == "missing-bean" && it.severity == DiagnosticSeverity.ERROR },
+            message,
+        )
+    }
+
     private fun bean(
         beanName: String,
         className: String,
         scope: String? = null,
+        constructorMetadata: ConstructorMetadata? = null,
     ) = BeanDefinition(
         ownerClassName = className,
         declarationName = beanName,
@@ -820,6 +847,7 @@ class StaticEngineFixesUnitTest {
         order = null,
         conditionalAnnotations = emptyList(),
         conditions = emptyList(),
+        constructorMetadata = constructorMetadata,
         scope = scope,
     )
 
@@ -861,6 +889,539 @@ class StaticEngineFixesUnitTest {
         lazy = lazy,
     )
 
+    /**
+     * 运行期手动注册的 Bean（`BeanContainer.registerBean`）在字节码里没有组件注解，
+     * 静态扫描看不到。若未声明，所有依赖它的注入点都会被误报 missing-bean（ERROR）。
+     * 通过 `taboolib.ioc.manualBeans` 声明后必须放行。
+     */
+    @Test
+    @DisplayName("手动 Bean 声明：依赖被声明为运行期手动注册时不再报 missing-bean")
+    fun manualBeanDeclarationSuppressesMissingBean() {
+        val beans = listOf(bean("greetingService", "com.example.core.GreetingService"))
+        val injections = listOf(
+            injection("com.example.core.GreetingService", "constructor[0]", "com.example.spi.PlatformPort", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.GreetingService"),
+            classEntry("com.example.spi.PlatformPort", isInterface = true),
+        )
+
+        val undeclared = StaticDiagnosisEngine.analyze(":plugin", index(beans, injections, classIndex))
+        assertMissingBean(undeclared, "未声明时该注入点应报 missing-bean（证明测试确实触发了原缺陷）")
+
+        val declared = StaticDiagnosisEngine.analyze(
+            ":plugin",
+            index(beans, injections, classIndex),
+            projectProperties = mapOf("taboolib.ioc.manualBeans" to "com.example.spi.PlatformPort"),
+        )
+        assertFalse(
+            declared.diagnostics.any { it.rule == "missing-bean" },
+            "已声明为手动注册的依赖必须放行——这是「显式构造 + registerBean」这条受支持路径的必需条件",
+        )
+        // 断言该注入点**零诊断**，而不只是「没有 missing-bean」：
+        // 若短路被改成「只压掉某几条规则」，只查 missing-bean 的断言会静默通过。
+        assertTrue(
+            declared.diagnostics.isEmpty(),
+            "声明命中后该注入点不应再产出任何诊断，实际：${declared.diagnostics.map { it.rule }}",
+        )
+    }
+
+    /**
+     * 声明只应放行**被声明的那个类型**，不得顺带放过其他缺失依赖。
+     */
+    @Test
+    @DisplayName("手动 Bean 声明：只放行被声明的类型，不波及其他缺失依赖")
+    fun manualBeanDeclarationDoesNotMaskOtherMissingBeans() {
+        val beans = listOf(bean("greetingService", "com.example.core.GreetingService"))
+        val injections = listOf(
+            injection("com.example.core.GreetingService", "port", "com.example.spi.PlatformPort", lazy = false),
+            // 另一个缺失依赖，**未**被声明
+            injection("com.example.core.GreetingService", "other", "com.example.spi.OtherPort", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.GreetingService"),
+            classEntry("com.example.spi.PlatformPort", isInterface = true),
+            classEntry("com.example.spi.OtherPort", isInterface = true),
+        )
+
+        val report = StaticDiagnosisEngine.analyze(
+            ":plugin",
+            index(beans, injections, classIndex),
+            projectProperties = mapOf("taboolib.ioc.manualBeans" to "com.example.spi.PlatformPort"),
+        )
+        val missing = report.diagnostics.filter { it.rule == "missing-bean" }
+
+        assertEquals(1, missing.size, "只应剩下未被声明的那个缺失依赖")
+        assertEquals("com.example.spi.OtherPort", missing.single().dependencyType)
+    }
+
     private fun tempDirPath(): java.nio.file.Path =
         java.nio.file.Files.createTempDirectory("static-engine-fixes")
+
+    // ==================== 多模块：扫描根可见性受限（subproject） ====================
+
+    /**
+     * 多模块回归（核心）：子模块的扫描根看不到其他模块的 Bean，跨模块注入点会被判为
+     * `missing-bean`。此时该结论**不成立**（容器扫的是最终 JAR 的全部类），必须降级为
+     * WARNING 而非阻断构建。
+     */
+    @Test
+    @DisplayName("可见性受限：跨模块注入的 missing-bean 降级为 WARNING，不阻断构建")
+    fun missingBeanIsDowngradedWhenScanVisibilityLimited() {
+        // core 模块：只有 GreetingService，注入 spi 的 PlatformPort（实现位于 platform 模块，不在扫描根内）
+        val beans = listOf(bean("greetingService", "com.example.core.GreetingService"))
+        val injections = listOf(
+            injection("com.example.core.GreetingService", "constructor[0]", "com.example.spi.PlatformPort", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.GreetingService"),
+            classEntry("com.example.spi.PlatformPort", isInterface = true),
+        )
+
+        val limited = StaticDiagnosisEngine.analyze(
+            ":core",
+            index(beans, injections, classIndex),
+            limitedScanVisibility = true,
+        )
+        val missingBeanDiagnostics = limited.diagnostics.filter { it.rule == "missing-bean" }
+
+        assertEquals(1, missingBeanDiagnostics.size, "依赖可见性规则仍应产出诊断（只是降级）")
+        assertEquals(
+            DiagnosticSeverity.WARNING,
+            missingBeanDiagnostics.single().severity,
+            "子模块里 missing-bean 不成立，必须是 WARNING——否则 failOnError 会误阻断正确工程",
+        )
+        assertTrue(
+            missingBeanDiagnostics.single().message.contains("subproject"),
+            "降级消息必须说明原因，否则用户无从理解为何 ERROR 变成 WARNING",
+        )
+        assertEquals(
+            1,
+            limited.visibilityDegradations.size,
+            "降级必须随报告留痕，否则「某条 error 为什么没拦住构建」无从解释",
+        )
+        // 标记必须置位：下游 `buildSolution` 靠它改写修复建议，漏置会让 Problems 报告的
+        // details 与 solution 自相矛盾（message 说「不成立」，建议却说「去补 Bean」）。
+        assertTrue(
+            missingBeanDiagnostics.single().visibilityDegraded,
+            "被降级的诊断必须带 visibilityDegraded 标记，供下游改写修复建议",
+        )
+    }
+
+    /**
+     * 降级集合里的第二条规则 `named-bean-not-found` 必须有断言钉住：它同样属于
+     * 「该名称的 Bean 可能位于其他模块」，子模块里不该阻断构建。
+     */
+    @Test
+    @DisplayName("可见性受限：限定名称找不到 Bean 的 named-bean-not-found 也降级为 WARNING")
+    fun namedBeanNotFoundIsDowngradedWhenScanVisibilityLimited() {
+        val beans = listOf(bean("greetingService", "com.example.core.GreetingService"))
+        val injections = listOf(
+            injection("com.example.core.GreetingService", "port", "com.example.spi.PlatformPort", lazy = false)
+                .copy(qualifierName = "platformPort"),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.GreetingService"),
+            classEntry("com.example.spi.PlatformPort", isInterface = true),
+        )
+
+        val limited = StaticDiagnosisEngine.analyze(
+            ":core",
+            index(beans, injections, classIndex),
+            limitedScanVisibility = true,
+        )
+        val diagnostic = limited.diagnostics.single { it.rule == "named-bean-not-found" }
+
+        assertEquals(
+            DiagnosticSeverity.WARNING,
+            diagnostic.severity,
+            "该名称的 Bean 可能整体位于其他模块，子模块里不得阻断构建",
+        )
+        assertTrue(diagnostic.visibilityDegraded, "必须带降级标记")
+        assertEquals(1, limited.visibilityDegradations.size, "必须留痕")
+
+        // 反向对照：组装层里同一输入必须仍是 ERROR，证明降级只由可见性开关驱动。
+        val normal = StaticDiagnosisEngine.analyze(":plugin", index(beans, injections, classIndex))
+        assertEquals(
+            DiagnosticSeverity.ERROR,
+            normal.diagnostics.single { it.rule == "named-bean-not-found" }.severity,
+            "组装层能看到全部模块，该名称确实不存在，必须保持 ERROR",
+        )
+    }
+
+    /**
+     * 条件 Bean 被判 DISABLED 时产出的 `missing-bean` 也属可见性假阳性，必须降级。
+     *
+     * 这条容易漏：它的 `candidateBeans` **非空**（候选确实被扫到了），只看候选是否为空会漏掉它。
+     * 而条件求值同样看不见扫描根之外——`ConditionalOnClass` 走 `hasClass`（索引 + 扫描
+     * ClassLoader）、`ConditionalOnBean` 只看本模块 Bean 列表，目标类/Bean 位于其他模块时
+     * 就会被误判 DISABLED 并连锁报错。
+     */
+    @Test
+    @DisplayName("可见性受限：候选因条件被判不满足而缺失的 missing-bean 也降级")
+    fun conditionDisabledMissingBeanIsDowngradedWhenScanVisibilityLimited() {
+        // 候选 Bean 带一个必然判为 DISABLED 的条件（ConditionalOnClass 指向不存在的类）
+        val conditionalBean = bean("portImpl", "com.example.core.PortImpl").copy(
+            conditions = listOf(
+                ConditionDescriptor(
+                    annotationName = "ConditionalOnClass",
+                    attributes = mapOf("value" to "com.example.platform.MissingClass"),
+                ),
+            ),
+        )
+        val injections = listOf(
+            injection("com.example.core.Consumer", "port", "com.example.core.Port", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.Consumer"),
+            classEntry("com.example.core.Port", isInterface = true),
+            classEntry("com.example.core.PortImpl").copy(interfaceNames = listOf("com.example.core.Port")),
+        )
+
+        val limited = StaticDiagnosisEngine.analyze(
+            ":core",
+            index(listOf(conditionalBean), injections, classIndex),
+            limitedScanVisibility = true,
+        )
+        val diagnostic = limited.diagnostics.single { it.rule == "missing-bean" }
+
+        assertTrue(diagnostic.candidateBeans.isNotEmpty(), "前提：该分支的候选非空，否则测不到目标场景")
+        assertEquals(
+            DiagnosticSeverity.WARNING,
+            diagnostic.severity,
+            "条件判定依赖扫描根可见性，子模块里该结论同样不成立",
+        )
+        assertTrue(diagnostic.visibilityDegraded, "必须带降级标记")
+    }
+
+    /**
+     * `manualBeans` 的放行**不得**顺带吞掉同一注入点上的其他本地错误。
+     *
+     * 回归背景：短路曾位于多候选检查之前，导致「本地已有多个可用候选」这类纯本地装配歧义
+     * 被静默压掉——用户为放行运行期注册的 Bean 而声明类型，却连带失去了重复 `@Primary`
+     * 这道真实门禁。
+     */
+    @Test
+    @DisplayName("手动 Bean 声明：不放行本地重复 @Primary 的装配歧义")
+    fun manualBeanDeclarationDoesNotSuppressMultiplePrimary() {
+        val beans = listOf(
+            bean("portA", "com.example.core.PortA").copy(primary = true),
+            bean("portB", "com.example.core.PortB").copy(primary = true),
+        )
+        val injections = listOf(
+            injection("com.example.core.Consumer", "port", "com.example.core.Port", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.Consumer"),
+            classEntry("com.example.core.Port", isInterface = true),
+            classEntry("com.example.core.PortA").copy(interfaceNames = listOf("com.example.core.Port")),
+            classEntry("com.example.core.PortB").copy(interfaceNames = listOf("com.example.core.Port")),
+        )
+
+        val report = StaticDiagnosisEngine.analyze(
+            ":test",
+            index(beans, injections, classIndex),
+            projectProperties = mapOf("taboolib.ioc.manualBeans" to "com.example.core.Port"),
+        )
+        val multiplePrimary = report.diagnostics.filter { it.rule == "multiple-primary-beans" }
+
+        assertEquals(1, multiplePrimary.size, "本地装配歧义与「运行期另有手动实例」无关，必须照常报出")
+        assertEquals(DiagnosticSeverity.ERROR, multiplePrimary.single().severity)
+    }
+
+    /**
+     * 反向对照：**同一份输入**在非 subproject（组装层）下必须仍为 ERROR。
+     * 这证明降级只由可见性开关驱动，而不是把规则改弱了。
+     */
+    @Test
+    @DisplayName("可见性正常：同一输入仍是 ERROR（证明降级只由开关驱动）")
+    fun missingBeanStaysErrorWhenScanVisibilityNormal() {
+        val beans = listOf(bean("greetingService", "com.example.core.GreetingService"))
+        val injections = listOf(
+            injection("com.example.core.GreetingService", "constructor[0]", "com.example.spi.PlatformPort", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.GreetingService"),
+            classEntry("com.example.spi.PlatformPort", isInterface = true),
+        )
+
+        val normal = StaticDiagnosisEngine.analyze(":plugin", index(beans, injections, classIndex))
+        val diagnostics = normal.diagnostics.filter { it.rule == "missing-bean" }
+
+        assertEquals(1, diagnostics.size)
+        assertEquals(
+            DiagnosticSeverity.ERROR,
+            diagnostics.single().severity,
+            "组装层能看到全部模块，缺失 Bean 是真实错误，必须保持 ERROR 以拦截",
+        )
+        assertTrue(normal.visibilityDegradations.isEmpty(), "非可见性受限时不得产生降级记录")
+    }
+
+    /**
+     * 关键边界：降级**只**作用于依赖可见性规则，结构性规则在子模块必须原样拦截。
+     *
+     * 若为了消除跨模块假阳性而整体跳过诊断，这些只依赖本模块字节码的真实缺陷会一并漏过。
+     */
+    @Test
+    @DisplayName("可见性受限：结构性规则（构造器不可解析）仍为 ERROR，不被一并降级")
+    fun structuralRulesStayErrorWhenScanVisibilityLimited() {
+        // bean-no-resolvable-constructor：多个构造器、无 @Inject、无无参构造器
+        val beans = listOf(
+            bean(
+                "badService",
+                "com.example.core.BadService",
+                constructorMetadata = ConstructorMetadata(
+                    hasExplicitInjectConstructor = false,
+                    totalConstructorCount = 2,
+                    runtimeSelectedConstructorHasParameters = true,
+                    runtimeSelectedConstructorHasNonNullableParameters = true,
+                    hasNoArgConstructor = false,
+                ),
+            ),
+        )
+
+        val limited = StaticDiagnosisEngine.analyze(
+            ":core",
+            index(beans, emptyList(), listOf(classEntry("com.example.core.BadService"))),
+            limitedScanVisibility = true,
+        )
+        val structural = limited.diagnostics.filter { it.rule == "bean-no-resolvable-constructor" }
+
+        assertEquals(1, structural.size, "结构性规则必须照常报出")
+        assertEquals(
+            DiagnosticSeverity.ERROR,
+            structural.single().severity,
+            "构造器不可解析只依赖本模块字节码，与跨模块可见性无关，必须保持 ERROR",
+        )
+    }
+
+    /**
+     * 降级判据是「**一个候选都没看见**」（`candidateBeans` 为空），不是「命中规则名」。
+     *
+     * 泛型实参不匹配是反例：候选 Bean **已在本地存在**，只是实参对不上，纯本地即可判定，
+     * 且运行期会抛 ClassCastException，属硬错误。降级必须放过它。
+     */
+    @Test
+    @DisplayName("可见性受限：泛型实参不匹配（候选在本地）仍为 ERROR，不被降级")
+    fun genericMismatchStaysErrorWhenScanVisibilityLimited() {
+        // 与既有 rejectsIncompatibleParameterizedDependency 同一构造口径：
+        // 候选 Impl 确实实现了 Port<String>，而依赖声明 Port<Long> → 命中泛型不匹配分支
+        val limited = StaticDiagnosisEngine.analyze(
+            ":core",
+            index(
+                beans = listOf(bean("impl", "com.example.Impl")),
+                injections = listOf(
+                    injection("com.example.Consumer", "service", "com.example.Port", lazy = false)
+                        .copy(dependencyGenericType = "com.example.Port<java.lang.Long>"),
+                ),
+                classIndex = listOf(
+                    classEntry("com.example.Port", isInterface = true),
+                    classEntry("com.example.Impl").copy(
+                        interfaceNames = listOf("com.example.Port"),
+                        genericSuperTypes = listOf("com.example.Port<java.lang.String>"),
+                    ),
+                ),
+            ),
+            limitedScanVisibility = true,
+        )
+        val missingBean = limited.diagnostics.filter { it.rule == "missing-bean" }
+
+        assertEquals(1, missingBean.size, "泛型不匹配必须照常报出")
+        assertEquals(
+            DiagnosticSeverity.ERROR,
+            missingBean.single().severity,
+            "候选已在本地存在、纯本地可判定，且运行期抛 ClassCastException，不得借可见性降级放过",
+        )
+        assertFalse(missingBean.single().visibilityDegraded, "未被降级的诊断不得带降级标记")
+        assertTrue(limited.visibilityDegradations.isEmpty(), "该情形不产生降级记录")
+    }
+
+    // ==================== 手动 Bean 声明的类型名形态 ====================
+
+    /**
+     * 声明按「两侧规范化后的类型名等值」匹配，因此用户按**源码习惯写法**也能命中。
+     *
+     * 回归背景：原先实现是原始字符串等值，写 `Outer.Inner` 匹配不上字节码里的 `Outer$Inner`，
+     * 声明**静默失效**（不报错，用户只看到一条归因到别处的 error），极难定位。
+     */
+    @Test
+    @DisplayName("手动 Bean 声明：嵌套类两种写法（Outer.Inner / Outer\$Inner）都能命中")
+    fun manualBeanDeclarationMatchesNestedClassInBothNotations() {
+        val beans = listOf(bean("consumer", "com.example.core.Consumer"))
+        val injections = listOf(
+            injection("com.example.core.Consumer", "port", "com.example.core.Outer\$Inner", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.Consumer"),
+            classEntry("com.example.core.Outer\$Inner"),
+        )
+
+        // 前置对照：未声明时该注入点必须真的报 missing-bean。否则下面的 assertFalse 会在
+        // 夹具失效或引擎行为变化后退化为恒真断言，测试形同虚设。
+        assertMissingBean(analyze(beans, injections, classIndex), "未声明时该注入点必须报 missing-bean（前置对照）")
+
+        // 源码习惯写法（点号分隔）
+        val dotNotation = StaticDiagnosisEngine.analyze(
+            ":plugin",
+            index(beans, injections, classIndex),
+            projectProperties = mapOf("taboolib.ioc.manualBeans" to "com.example.core.Outer.Inner"),
+        )
+        assertFalse(
+            dotNotation.diagnostics.any { it.rule == "missing-bean" },
+            "按源码习惯写 Outer.Inner 必须命中字节码里的 Outer\$Inner，否则声明会静默失效",
+        )
+
+        // 字节码原样写法（$ 分隔）
+        val dollarNotation = StaticDiagnosisEngine.analyze(
+            ":plugin",
+            index(beans, injections, classIndex),
+            projectProperties = mapOf("taboolib.ioc.manualBeans" to "com.example.core.Outer\$Inner"),
+        )
+        assertFalse(
+            dollarNotation.diagnostics.any { it.rule == "missing-bean" },
+            "字节码原样写法也必须命中",
+        )
+    }
+
+    /**
+     * 数组依赖的 `dependencyType` 是 `Foo[]` 形态，而用户通常只写元素类型 `Foo`——
+     * 两者必须都能命中。
+     */
+    @Test
+    @DisplayName("手动 Bean 声明：数组依赖写元素类型或数组形态都能命中")
+    fun manualBeanDeclarationMatchesArrayDependency() {
+        val beans = listOf(bean("consumer", "com.example.core.Consumer"))
+        val injections = listOf(
+            injection("com.example.core.Consumer", "ports", "com.example.core.Port[]", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.Consumer"),
+            classEntry("com.example.core.Port", isInterface = true),
+        )
+
+        // 前置对照：未声明时必须报错，证明该数组注入点确实走到了缺失判定。
+        assertMissingBean(analyze(beans, injections, classIndex), "未声明时数组依赖必须报 missing-bean（前置对照）")
+
+        for (declaration in listOf("com.example.core.Port", "com.example.core.Port[]")) {
+            val report = StaticDiagnosisEngine.analyze(
+                ":plugin",
+                index(beans, injections, classIndex),
+                projectProperties = mapOf("taboolib.ioc.manualBeans" to declaration),
+            )
+            assertFalse(
+                report.diagnostics.any { it.rule == "missing-bean" },
+                "声明 '$declaration' 应命中数组依赖 com.example.core.Port[]",
+            )
+        }
+    }
+
+    /**
+     * 大小写容错：FQCN 本应大小写敏感，但声明失效是静默的，容错可避免极难定位的误配。
+     */
+    @Test
+    @DisplayName("手动 Bean 声明：大小写不同也能命中（声明失效是静默的，故做容错）")
+    fun manualBeanDeclarationIsCaseInsensitive() {
+        val beans = listOf(bean("consumer", "com.example.core.Consumer"))
+        val injections = listOf(
+            injection("com.example.core.Consumer", "port", "com.example.core.Port", lazy = false),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.core.Consumer"),
+            classEntry("com.example.core.Port", isInterface = true),
+        )
+
+        assertMissingBean(analyze(beans, injections, classIndex), "未声明时必须报 missing-bean（前置对照）")
+
+        val report = StaticDiagnosisEngine.analyze(
+            ":plugin",
+            index(beans, injections, classIndex),
+            projectProperties = mapOf("taboolib.ioc.manualBeans" to "COM.Example.Core.PORT"),
+        )
+        assertFalse(
+            report.diagnostics.any { it.rule == "missing-bean" },
+            "仅大小写不同不应导致声明静默失效",
+        )
+    }
+
+    /**
+     * 声明**不得**压掉「泛型实参不匹配」这条 ERROR：它的语法是纯 FQCN 列表，无法表达泛型实参，
+     * 因此没有能力消除该歧义，让声明顺带放过它属于静默吞掉硬错误。
+     */
+    @Test
+    @DisplayName("手动 Bean 声明：不放行泛型实参不匹配的硬错误")
+    fun manualBeanDeclarationDoesNotSuppressGenericMismatch() {
+        val report = StaticDiagnosisEngine.analyze(
+            ":test",
+            index(
+                beans = listOf(bean("impl", "com.example.Impl")),
+                injections = listOf(
+                    injection("com.example.Consumer", "service", "com.example.Port", lazy = false)
+                        .copy(dependencyGenericType = "com.example.Port<java.lang.Long>"),
+                ),
+                classIndex = listOf(
+                    classEntry("com.example.Port", isInterface = true),
+                    classEntry("com.example.Impl").copy(
+                        interfaceNames = listOf("com.example.Port"),
+                        genericSuperTypes = listOf("com.example.Port<java.lang.String>"),
+                    ),
+                ),
+            ),
+            projectProperties = mapOf("taboolib.ioc.manualBeans" to "com.example.Port"),
+        )
+        val missingBean = report.diagnostics.filter { it.rule == "missing-bean" }
+
+        assertEquals(1, missingBean.size, "泛型实参不匹配必须照常报出")
+        assertEquals(
+            DiagnosticSeverity.ERROR,
+            missingBean.single().severity,
+            "纯 FQCN 声明无法表达泛型实参，不得顺带压掉这条硬错误",
+        )
+        // 钉死「确实命中泛型分支」：否则该用例可能因为走了「压根没有候选」那条分支而通过，
+        // 而那正是声明本应放行的场景——两者结论相反，必须区分。
+        assertTrue(
+            missingBean.single().message.contains("类型实参"),
+            "必须走泛型实参不匹配分支，而不是「没有候选」分支；实际消息：${missingBean.single().message}",
+        )
+        assertTrue(
+            missingBean.single().candidateBeans.isNotEmpty(),
+            "泛型分支的候选非空（候选在本地，只是实参不符）",
+        )
+    }
+
+    /**
+     * `named-bean-type-mismatch` **刻意不参与降级**：它的候选恒非空（同名 Bean 已在本地），
+     * 属可本地判定的事实,不该被可见性维度掩盖。
+     *
+     * 钉死这条是有价值的：一旦有人把它加回降级集合，子模块会静默放过一个真实的类型错误。
+     */
+    @Test
+    @DisplayName("可见性受限：named-bean-type-mismatch 不被降级（候选恒在本地）")
+    fun namedBeanTypeMismatchIsNotDowngradedWhenScanVisibilityLimited() {
+        val beans = listOf(bean("myBean", "com.example.OtherService"))
+        val injections = listOf(
+            injection("com.example.Consumer", "svc", "com.example.ServiceA", lazy = false)
+                .copy(qualifierName = "myBean"),
+        )
+        val classIndex = listOf(
+            classEntry("com.example.Consumer"),
+            classEntry("com.example.ServiceA", isInterface = true),
+            classEntry("com.example.OtherService"),
+        )
+
+        val limited = StaticDiagnosisEngine.analyze(
+            ":core",
+            index(beans, injections, classIndex),
+            limitedScanVisibility = true,
+        )
+        val diagnostic = limited.diagnostics.single { it.rule == "named-bean-type-mismatch" }
+
+        assertTrue(diagnostic.candidateBeans.isNotEmpty(), "前提：同名 Bean 已在本地，候选非空")
+        assertEquals(
+            DiagnosticSeverity.ERROR,
+            diagnostic.severity,
+            "同名 Bean 已在本地，类型不符是本地可判定的真实错误，不得借可见性降级放过",
+        )
+        assertFalse(diagnostic.visibilityDegraded, "不得带降级标记")
+        assertTrue(limited.visibilityDegradations.isEmpty(), "不得产生降级记录")
+    }
 }

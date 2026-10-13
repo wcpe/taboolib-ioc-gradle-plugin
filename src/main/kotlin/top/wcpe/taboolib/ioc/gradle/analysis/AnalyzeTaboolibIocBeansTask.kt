@@ -90,6 +90,35 @@ abstract class AnalyzeTaboolibIocBeansTask : DefaultTask() {
     @get:Input
     abstract val projectPath: Property<String>
 
+    /**
+     * 扫描根可见性是否受限（`taboolib.subproject = true`）：**不跳过本工程的诊断，只降级其中一类规则的严重级别**。
+     *
+     * 与 `verifyTaboolibIoc` / `taboolibIocDoctor` 的 `skipBecauseSubproject` **语义不同**：那两处是
+     * 「真的跳过」，本属性只是把该事实转交给引擎（见 `StaticDiagnosisEngine` 的 `limitedScanVisibility`）。
+     * 刻意不叫 `skipBecauseSubproject`，避免后人按「跳过」理解本任务的行为。
+     *
+     * **降级范围**（引擎据诊断自身事实判定，不匹配消息文案）：
+     * - 依赖可见性类规则中**因「一个候选都没看见」而不成立**的那部分，由 ERROR 降为 WARNING。
+     *   实际适用的是无候选的 `missing-bean` 与 `named-bean-not-found`；
+     *   `named-bean-type-mismatch` 的候选恒非空（同名 Bean 已在本地），故不会被降级；
+     * - 结构性规则（构造器不可解析、类型不可实例化、生命周期签名非法、切点表达式非法等）
+     *   **保持 ERROR**——它们只需本模块自身字节码即可判定，与跨模块可见性无关。
+     *
+     * **为什么降级而不是整体跳过**：子模块只随组装层打包，其扫描根（本模块编译输出 + 本模块
+     * classpath + 本模块 `taboo` 配置）**天然看不到其他模块的类**，跨模块注入点必然被误报为
+     * `missing-bean`（ERROR，默认阻断构建）。例：`core` 只依赖 `spi`，某 `@Service` 构造注入
+     * `spi` 的端口而实现位于 `platform`——`core` 看不到该实现，会把完全合法的代码判为错误。
+     * 但若整体跳过，本模块自身的真实结构性缺陷会一并漏过，故只降级可见性相关的那一类；
+     * 假阳性比漏报更有害，它会迫使开发者关掉整道门禁，连带失去对真实错误的拦截。
+     *
+     * 诊断的权威归属是**组装层**（它经 `taboo` 能看到全部模块），降级只是把判定权交还给它。
+     *
+     * 未设置时按 `false` 处理，保持非 subproject 工程的既有行为逐字不变。
+     */
+    @get:Input
+    @get:Optional
+    abstract val limitedScanVisibility: Property<Boolean>
+
     @get:OutputFile
     abstract val reportFile: RegularFileProperty
 
@@ -146,12 +175,25 @@ abstract class AnalyzeTaboolibIocBeansTask : DefaultTask() {
                 scanClassLoader = it,
                 weaving = weavingEnabled,
                 weavePlan = weavePlan,
+                limitedScanVisibility = limitedScanVisibility.getOrElse(false),
             )
         }
         warnIfWovenResidue(index, weavingEnabled)
 
         val outputFile = reportFile.get().asFile.toPath()
         StaticAnalysisJsonWriter.write(report, outputFile)
+
+        // 第三类「结论变化」出口：可见性受限（`taboolib.subproject = true`）把依赖可见性诊断由 ERROR 降为 WARNING。
+        // 与上面两处同类，必须给出摘要——否则用户只看到 warnings 计数变了、构建不再拦截，却无从知道原因。
+        // 用 lifecycle 而非 info：降级会改变门禁行为（原本阻断构建的 error 不再拦截），默认就该被看见。
+        if (report.visibilityDegradations.isNotEmpty()) {
+            logger.lifecycle(
+                "[taboolibIoc] 因扫描根可见性受限（taboolib.subproject=true）降级 " +
+                    "${report.visibilityDegradations.size} 条依赖可见性诊断（ERROR → WARNING）；" +
+                    "跨模块依赖是否真的缺失以组装层（subproject=false）的诊断为准，" +
+                    "明细见报告 visibilityDegradations。",
+            )
+        }
 
         val errorCount = report.diagnostics.count { it.severity == DiagnosticSeverity.ERROR }
         val warningCount = report.diagnostics.count { it.severity == DiagnosticSeverity.WARNING }
@@ -263,7 +305,21 @@ abstract class AnalyzeTaboolibIocBeansTask : DefaultTask() {
         return "${ruleDisplayName(diagnostic.rule)}: ${diagnostic.ownerClassName}#${diagnostic.declarationName} -> ${diagnostic.dependencyType}"
     }
 
+    /**
+     * 生成 Problems 报告里的「修复建议」（`solution`）。
+     *
+     * 降级诊断必须在此改写建议：此时 `details`（即 message）已说明「扫描根看不到其他模块的类，
+     * 无法据此判定该依赖是否真的缺失」，若建议仍按规则文案说「补充可扫描且类型兼容的 Bean」，
+     * 两者会同时进入 Gradle Problems 报告并互相矛盾，把用户引去修一个**可能根本不存在**的缺陷。
+     *
+     * 泛型实参不匹配那类诊断**不会**被降级（候选已在本地可见，判定与跨模块可见性无关），
+     * 因此无需为其特判——降级标记本身就是唯一判据。
+     */
     private fun buildSolution(diagnostic: StaticDiagnostic): String {
+        if (diagnostic.visibilityDegraded) {
+            return "本条判定因扫描根看不到其他模块而不成立，无需据此修改代码；" +
+                "请以组装层（taboolib.subproject=false，经 taboo 可见全部模块）的诊断为准。"
+        }
         return when (diagnostic.rule) {
             "missing-bean" -> "补充可扫描且类型兼容的 Bean，或让现有条件 Bean 在当前构建下生效。"
             "named-bean-not-found" -> "补充对应名称的 Bean，或修正 @Named/@Resource 指定的名称。"

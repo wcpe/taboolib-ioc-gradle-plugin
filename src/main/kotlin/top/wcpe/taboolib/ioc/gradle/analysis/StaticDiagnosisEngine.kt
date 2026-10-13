@@ -30,6 +30,22 @@ internal object StaticDiagnosisEngine {
          * （与今天逐字一致），**绝不退回「预测引擎是否会织入」**（见 §2.3.4 / §2.3.6）。
          */
         weavePlan: WeavePlan? = null,
+        /**
+         * 扫描根的**可见性受限**标记（`taboolib.subproject = true` 时为 true）。
+         *
+         * 子模块只随组装层打包，其扫描根 = 本模块编译输出 + 本模块 classpath + 本模块 `taboo` 配置；
+         * 而子模块的 `taboo` 配置为空，因此**看不到其他被一并打包的模块**。此时「找不到候选 Bean」
+         * 并不代表运行期失败——容器扫的是最终 JAR 的全部类（详见 README「作用域与扫描说明」）。
+         *
+         * 按「严重度对齐运行时行为」的既有原则（见 `analyzeInjectionPoint` 中泛型分支的注释），
+         * 依赖可见性类规则（`missing-bean` 等）在此模式下**降级为 WARNING**并改写消息说明原因；
+         * 而结构性规则（构造器不可解析、类型不可实例化、生命周期签名非法、重复 Bean 名、
+         * 切点非法等）**保持原样**——它们只依赖本模块自身的字节码，与跨模块可见性无关，
+         * 在子模块依然必须拦截。诊断的权威判定留给能看到全部模块的组装层。
+         *
+         * 默认 false，保持非 subproject 工程的既有行为逐字不变。
+         */
+        limitedScanVisibility: Boolean = false,
     ): StaticAnalysisReport {
         val hierarchy = TypeHierarchy(index.classIndex, scanClassLoader, typeAliases)
         val beanConditionStates = index.beanIndex.associateWith { bean ->
@@ -37,9 +53,19 @@ internal object StaticDiagnosisEngine {
         }
         val classEntryByClassName = index.classIndex.associateBy { it.className }
         val knownScopes = parseKnownScopes(projectProperties)
+        // 运行期手动注册的 Bean（`BeanContainer.registerBean`）：静态看不到，需显式声明，
+        // 否则「显式构造 + 注册」这条受支持的装配路径会被误报为 missing-bean。
+        val manualBeanTypes = parseManualBeans(projectProperties)
         val diagnostics = (
             index.injectionPointIndex.flatMap { injectionPoint ->
-                analyzeInjectionPoint(injectionPoint, index.beanIndex, index.componentScans, hierarchy, beanConditionStates)
+                analyzeInjectionPoint(
+                    injectionPoint,
+                    index.beanIndex,
+                    index.componentScans,
+                    hierarchy,
+                    beanConditionStates,
+                    manualBeanTypes,
+                )
             } + index.missingInjectCandidateIndex.flatMap { candidate ->
                 analyzeMissingInjectCandidate(candidate, index.beanIndex, index.componentBeanTypes, hierarchy)
             } + index.beanIndex.flatMap { bean ->
@@ -54,17 +80,126 @@ internal object StaticDiagnosisEngine {
             analyzeAopSilentFailures(index.beanIndex, index.aspectIndex, classEntryByClassName, weaving, weavePlan)
             ).sortedWith(compareBy({ it.severity.name }, { it.ownerClassName }, { it.declarationName }, { it.rule }))
 
+        val (finalDiagnostics, visibilityDegradations) =
+            applyScanVisibilityDegradation(diagnostics, limitedScanVisibility)
+
         return StaticAnalysisReport(
             projectPath = projectPath,
             beanIndex = index.beanIndex,
             injectionPointIndex = index.injectionPointIndex,
             componentScans = index.componentScans,
             typeAliasIndex = typeAliases,
-            diagnostics = diagnostics,
+            diagnostics = finalDiagnostics,
             // 把抑制与降级一并带进报告：否则「结论为什么变了」在报告里无从追溯。
             sourceIndexDegradations = index.sourceIndexDegradations,
             suppressedMissingInjections = index.suppressedMissingInjections,
+            visibilityDegradations = visibilityDegradations,
         )
+    }
+
+    /**
+     * 允许被降级的规则**白名单**（降级的第一道闸门）。与之配合的第二道闸门是按成因细分的
+     * [isScanVisibilityMiss]，两者缺一不可，但**职责不同**：
+     *
+     * 1. **本白名单 = 粗筛**「这条规则是否有可能因看不到其他模块而不成立」。
+     * 2. **[isScanVisibilityMiss] = 细筛**「这条具体诊断的成因是否属于可见性问题」。
+     *
+     * **为什么白名单不是冗余的**（这一点极易误判）：结构性规则（构造器不可解析、类型不可实例化、
+     * 生命周期签名非法、`@Value` 表达式非法、切点非法、未知作用域等）调用 `diagnostic(...)` 时
+     * **根本不传 `candidateBeans`**，因此它们的候选列表**默认为空**。而判据的第一条恰好是
+     * 「候选为空 ⇒ 视为可见性 miss」——所以**只留判据、去掉白名单，这些结构性规则会被全部误降级**，
+     * 本模块内的真实缺陷将不再拦截。白名单正是挡住它们的那道防线。
+     *
+     * 反过来，白名单内的规则仍要过判据，因为同一条规则下混有不同成因：
+     * - `missing-bean` 在两种情形下降级：**压根没有可赋值候选**、或候选**因条件被判不满足**而缺失
+     *   （条件求值同样看不见扫描根之外）。候选存在但泛型实参不匹配**不降级**（候选来自本模块，
+     *   属可本地判定的硬错误）。
+     * - `named-bean-not-found` 降级（该分支的 `candidateBeans` 恒为空）。
+     *
+     * **`named-bean-type-mismatch` 刻意不列入**：该诊断只在「同名 Bean 已存在、只是类型不符」
+     * 时产出，其 `candidateBeans` 恒非空且非条件原因。也就是说它**即使列入也过不了判据**，
+     * 行为不会变——但列入会误导读者以为它会被降级，故直接不写。
+     * 注意这是「双保险」而非「冗余」：判据负责真正的拦截，白名单负责表达「本规则不在降级范围内」
+     * 这一意图，且不依赖「该规则的候选恰好非空」这一实现细节。
+     */
+    private val SCAN_VISIBILITY_DEPENDENT_RULES = setOf(
+        // 「没有任何可赋值候选」——候选可能整体位于扫描根之外的其他模块。
+        "missing-bean",
+        // 「限定名称对应的 Bean 不存在」——该名称的 Bean 可能在别的模块。
+        "named-bean-not-found",
+    )
+
+    /**
+     * 判据：这条诊断是否是「**结论可能因看不到其他模块的类/Bean 而不成立**」。
+     *
+     * 本函数是降级的**第二道闸门**（细筛），只对已通过
+     * [SCAN_VISIBILITY_DEPENDENT_RULES] 白名单的诊断生效；两者分工见该白名单的注释。
+     * 这里只负责判断「这一条具体诊断的成因是否属于可见性问题」，不负责限定规则范围。
+     *
+     * 判据取自诊断自身携带的事实，**不依赖消息文案**。两类都算「miss」：
+     *
+     * 1. `candidateBeans` 为空 ⇒ 扫描根里没有任何可赋值候选。候选完全可能整体位于其他模块，
+     *    结论不成立，必须降级（否则假阳性阻断子模块构建）。
+     * 2. [StaticDiagnostic.candidatesDisabledByCondition] ⇒ 候选确实被扫到了，但**条件求值**
+     *    判为不满足。条件求值同样看不到扫描根之外：`ConditionalOnClass` 走 `hasClass`
+     *    （索引 + 扫描 ClassLoader）、`ConditionalOnBean` 只看本模块 Bean 列表，
+     *    因此「目标类/Bean 位于其他模块」会让条件被误判 DISABLED 并连锁产出 `missing-bean`。
+     *    注意这类诊断的 `candidateBeans` **非空**，只看候选是否为空会漏掉它。
+     *
+     * **本函数不能单独作为降级依据**：结构性规则调用 `diagnostic(...)` 时根本不传
+     * `candidateBeans`，其候选列表默认为空，会被第 1 条误判为「可见性 miss」。
+     * 这正是白名单必须存在的原因（见 [SCAN_VISIBILITY_DEPENDENT_RULES]）。
+     *
+     * 以下情形**保持 ERROR**（它们的候选来自本模块，属可本地判定的事实）：
+     * - 泛型实参不匹配（运行期注入成功但使用点抛 `ClassCastException`，源码已论证必须拦截）；
+     * - 同名 Bean 类型不兼容（同名 Bean 已在本地存在）；
+     * - 本地存在多个候选（重复 `@Primary`、未限定多候选）——属装配歧义，与跨模块可见性无关。
+     */
+    private fun isScanVisibilityMiss(diagnostic: StaticDiagnostic): Boolean {
+        return diagnostic.candidateBeans.isEmpty() || diagnostic.candidatesDisabledByCondition
+    }
+
+    /**
+     * 在可见性受限时，把「因找不到候选而不成立」的诊断由 ERROR 降级为 WARNING，并改写消息说明原因。
+     *
+     * **为什么降级而不是整体跳过**：子模块里仍有一批与可见性无关的结构性错误必须拦截
+     * （构造器不可解析、组件类型不可实例化、生命周期签名非法、切点表达式非法等），
+     * 它们只需要本模块自身的字节码即可判定。整体跳过会让这些真实缺陷一并漏过。
+     *
+     * **为什么降级是安全的**：诊断的权威归属是能看到全部模块的组装层；子模块里这条规则
+     * 本就无法给出可靠结论（扫描根天然不完整），把它报成阻断构建的 ERROR 属于「假阳性」，
+     * 而假阳性比漏报更有害——它会迫使开发者用 `analysisFailOnError=false` 之类的全局开关
+     * 关掉整道门禁，连带失去对真实错误的拦截。
+     *
+     * 降级留痕：返回的说明列表随报告落盘，保证「报告里为什么少了某条 error」可追溯。
+     * 被降级的诊断会带上 [StaticDiagnostic.visibilityDegraded] 标记，供下游改写修复建议。
+     */
+    private fun applyScanVisibilityDegradation(
+        diagnostics: List<StaticDiagnostic>,
+        limitedScanVisibility: Boolean,
+    ): Pair<List<StaticDiagnostic>, List<String>> {
+        if (!limitedScanVisibility) {
+            return diagnostics to emptyList()
+        }
+        val degradations = mutableListOf<String>()
+        val degraded = diagnostics.map { diagnostic ->
+            if (diagnostic.severity != DiagnosticSeverity.ERROR ||
+                diagnostic.rule !in SCAN_VISIBILITY_DEPENDENT_RULES ||
+                !isScanVisibilityMiss(diagnostic)
+            ) {
+                return@map diagnostic
+            }
+            degradations += "${diagnostic.ownerClassName}#${diagnostic.declarationName} -> " +
+                "${diagnostic.dependencyType}（${diagnostic.rule}）"
+            diagnostic.copy(
+                severity = DiagnosticSeverity.WARNING,
+                message = diagnostic.message +
+                    "（当前工程 taboolib.subproject=true，扫描根看不到其他模块的类，" +
+                    "无法据此判定该依赖是否真的缺失；已降级为警告，权威判定见组装层。）",
+                visibilityDegraded = true,
+            )
+        }.sortedWith(compareBy({ it.severity.name }, { it.ownerClassName }, { it.declarationName }, { it.rule }))
+        return degraded to degradations
     }
 
     private fun analyzeInjectionPoint(
@@ -73,6 +208,7 @@ internal object StaticDiagnosisEngine {
         componentScans: List<ComponentScanDefinition>,
         hierarchy: TypeHierarchy,
         beanConditionStates: Map<BeanDefinition, ConditionEvaluationState>,
+        manualBeanTypes: Set<String> = emptySet(),
     ): List<StaticDiagnostic> {
         val assignableCandidates = beans.filter {
             hierarchy.isAssignable(it.exposedType, injectionPoint.dependencyType) && hierarchy.isGenericMatch(it, injectionPoint)
@@ -86,10 +222,26 @@ internal object StaticDiagnosisEngine {
             },
             componentScans,
         ).filter { beanConditionStates[it] == ConditionEvaluationState.ENABLED }
+        // 以下四项都是纯计算（无副作用），提前到短路之前，供短路条件判断「本地是否已有可用候选」。
         val inScanCandidates = applyComponentScan(assignableCandidates, componentScans)
         val activeCandidates = inScanCandidates.filter { beanConditionStates[it] == ConditionEvaluationState.ENABLED }
         val unknownConditionCandidates = inScanCandidates.filter { beanConditionStates[it] == ConditionEvaluationState.UNKNOWN }
         val disabledConditionCandidates = inScanCandidates.filter { beanConditionStates[it] == ConditionEvaluationState.DISABLED }
+        // 声明为「运行期手动注册」的依赖：静态看不到实例，但运行期确实存在，因此放行。
+        //
+        // 两类**不**放行，它们说的是「本地候选自身的问题」，与「运行期另有一个手动实例」无关：
+        //   1. **泛型实参不匹配**：本地候选已存在、只是实参对不上，注入后使用点必抛
+        //      ClassCastException（见下方泛型分支注释）。而 `manualBeans` 的语法是纯 FQCN 列表、
+        //      无法表达泛型实参，没有能力消除这份歧义；
+        //   2. **本地已有多个可用候选**：重复 `@Primary`、未限定的多候选属本地装配歧义，
+        //      不能因为「运行期还会手动注册一个」就静默放过。
+        // 反过来，本地一个可用候选都没有时才短路——这正是该声明要解决的场景。
+        if (genericRejectedCandidates.isEmpty() &&
+            activeCandidates.size <= 1 &&
+            manualBeanTypes.contains(normalizeManualBeanKey(injectionPoint.dependencyType))
+        ) {
+            return emptyList()
+        }
 
         val qualifierName = injectionPoint.qualifierName
         if (qualifierName != null) {
@@ -156,6 +308,8 @@ internal object StaticDiagnosisEngine {
                             injectionPoint = injectionPoint,
                             message = "限定名称 '$qualifierName' 的 Bean 存在，但其条件在当前构建下不满足，依赖 ${injectionPoint.dependencyType} 仍然缺失。",
                             candidateBeans = namedDisabledCandidates.map { it.beanName },
+                            // 条件求值看不到扫描根之外的类/Bean，子模块可能误判 DISABLED。
+                            candidatesDisabledByCondition = true,
                         ),
                     )
                 }
@@ -183,6 +337,8 @@ internal object StaticDiagnosisEngine {
                         injectionPoint = injectionPoint,
                         message = "依赖 ${injectionPoint.dependencyType} 存在条件 Bean 候选，但这些条件在当前构建下均不满足，因此依赖仍然缺失。",
                         candidateBeans = disabledConditionCandidates.map { it.beanName },
+                        // 条件求值看不到扫描根之外的类/Bean，子模块可能误判 DISABLED。
+                        candidatesDisabledByCondition = true,
                     ),
                 )
 
@@ -310,6 +466,7 @@ internal object StaticDiagnosisEngine {
         injectionPoint: InjectionPointDefinition,
         message: String,
         candidateBeans: List<String> = emptyList(),
+        candidatesDisabledByCondition: Boolean = false,
     ): StaticDiagnostic {
         return StaticDiagnostic(
             severity = severity,
@@ -325,6 +482,7 @@ internal object StaticDiagnosisEngine {
             dependencyType = injectionPoint.dependencyType,
             message = message,
             candidateBeans = candidateBeans.distinct().sorted(),
+            candidatesDisabledByCondition = candidatesDisabledByCondition,
         )
     }
 
@@ -1138,6 +1296,74 @@ internal object StaticDiagnosisEngine {
             ?.filter { it.isNotEmpty() }
             ?.toSet()
             ?: emptySet()
+    }
+
+    /**
+     * 解析「运行期手动注册的 Bean 类型」声明（项目属性 `taboolib.ioc.manualBeans`，逗号分隔的 FQCN）。
+     *
+     * **为什么需要它**：`BeanContainer.registerBean(name, instance)` 是受支持的公开装配路径，
+     * 典型场景是**需要外部参数、无法自动装配**的构件——例如平台实现需要 `Plugin` 实例，
+     * 只能由插件壳显式构造后注册。这类 Bean 在字节码里没有任何组件注解，静态扫描看不到，
+     * 于是所有依赖它的注入点都会被误报为 `missing-bean`（ERROR，默认阻断构建）。
+     *
+     * 与 `taboolib.ioc.knownScopes` 同一范式：静态无法推断的事实，由使用方显式声明。
+     *
+     * **匹配语义是「类型名精确等值」，不是「可赋值判定」**——两边都先经
+     * [normalizeManualBeanKey] 规范化，因此下列写法都能命中（见该函数的形态说明）：
+     * 源码习惯的嵌套类写法 `com.x.Outer.Inner`、字节码形态 `com.x.Outer$Inner`、
+     * 数组 `com.x.Foo` 与 `com.x.Foo[]`、以及残留的泛型实参/通配符/`?`。
+     *
+     * 注意：**声明的必须是注入点上写的那个类型本身**。若注入点声明的是接口/父类型，
+     * 就必须写该接口/父类型的 FQCN —— 写实现类不会命中（按类型名等值匹配，不做层次推导）。
+     *
+     * 未声明时返回空集，既有工程行为逐字不变。
+     */
+    private fun parseManualBeans(projectProperties: Map<String, String>): Set<String> {
+        return projectProperties["taboolib.ioc.manualBeans"]
+            ?.split(',')
+            ?.map { normalizeManualBeanKey(it) }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            ?: emptySet()
+    }
+
+    /**
+     * 把类型名规范化为「可用于手动 Bean 声明的比较键」。
+     *
+     * 声明的两侧（`taboolib.ioc.manualBeans` 的取值 与 `InjectionPointDefinition.dependencyType`）
+     * 都经此函数折叠，使用户无论写源码习惯写法还是字节码原样写法都能命中：
+     *
+     * | 输入形态 | 规范化结果 | 说明 |
+     * |---|---|---|
+     * | `com.x.Outer.Inner` / `com.x.Outer$Inner` | `com.x.outer.inner` | 嵌套类两种写法折叠为一（统一把 `$` 折成 `.`） |
+     * | `com.x.Foo[]` / `com.x.Foo` | `com.x.foo` | 剥掉数组维度：`dependencyType` 对数组是 `com.x.Foo[]`，而用户通常只写元素类型 |
+     * | `java.util.List<com.x.Foo>` | `java.util.list` | 剥掉泛型实参（`dependencyType` 本就已擦除，此处兼容用户多写） |
+     * | `com.x.Port?` / `com.x.Port<? extends X>` | `com.x.port` | 剥掉 Kotlin 可空标记与通配符 |
+     *
+     * **为什么把 `$` 折成 `.`**：`$` 只出现在字节码名的嵌套类分隔处，把它折成 `.` 后与源码写法
+     * 重合，且不会与包名分隔符产生歧义（`.` 在两侧含义一致）。反向折叠（`.` → `$`）则需要
+     * 判断「哪些点是包名、哪些点是嵌套类」，只能靠大小写猜，不可靠。
+     *
+     * 全部转小写比较：FQCN 本应大小写敏感，但此处做容错，避免「仅大小写不同」造成的**静默不生效**
+     * ——声明失效时不会报错，用户只会看到一条被归因到别处的 error，极难定位。
+     */
+    private fun normalizeManualBeanKey(typeName: String): String {
+        var name = typeName.trim().replace(" ", "")
+        // 剥掉泛型实参（`List<Map<String, Foo>>` 这类嵌套泛型：截到首个 '<' 即可，实参无需保留）
+        val genericStart = name.indexOf('<')
+        if (genericStart >= 0) {
+            name = name.substring(0, genericStart)
+        }
+        // 剥掉数组维度（`Foo[]`）与变长参数（`Foo...`）
+        name = name.removeSuffix("...")
+        while (name.endsWith("[]")) {
+            name = name.removeSuffix("[]")
+        }
+        // 剥掉 Kotlin 可空标记（`Port?`）
+        name = name.trimEnd('?')
+        // 嵌套类分隔符折叠：字节码用 `$`，源码用 `.`，统一取 `.` 形态使两者可比
+        name = name.replace('$', '.')
+        return name.lowercase()
     }
 
     // ==================== P1：AOP 静默失效规则组 ====================

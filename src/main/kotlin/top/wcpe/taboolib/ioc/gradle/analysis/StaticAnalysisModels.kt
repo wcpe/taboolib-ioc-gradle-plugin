@@ -231,6 +231,26 @@ internal data class StaticDiagnostic(
     val dependencyType: String,
     val message: String,
     val candidateBeans: List<String> = emptyList(),
+    /**
+     * 该诊断的候选**全部因条件求值不满足而被拒**（`@ConditionalOn*` 判为 DISABLED）。
+     *
+     * 条件求值同样看不到扫描根之外的类/Bean：`ConditionalOnClass` 走 `hasClass`（索引 + 扫描
+     * ClassLoader）、`ConditionalOnBean` 只看本模块的 Bean 列表。子模块里这两者都会因
+     * 「目标类/Bean 位于其他模块」而误判 DISABLED，进而连锁产出 `missing-bean`（ERROR）。
+     *
+     * 这类诊断的 `candidateBeans` **非空**（候选确实被扫描到了），因此单看候选是否为空无法
+     * 识别它；而用消息文案匹配又太脆弱。故把这一事实在产出点显式记录，供可见性降级判定使用。
+     */
+    val candidatesDisabledByCondition: Boolean = false,
+    /**
+     * 该诊断是否因**扫描根可见性受限**（`taboolib.subproject = true`）而被由 ERROR 降级为 WARNING。
+     *
+     * 下游必须据此改写「修复建议」：降级后这条判定并不代表依赖真的缺失，
+     * 若仍提示「补充可扫描的 Bean」，就会与 message 里「不足以确认缺失」自相矛盾，
+     * 引导用户去修一个可能根本不存在的缺陷。故该标记随诊断一起向下传递，
+     * 而不是让下游去匹配 message 文案。
+     */
+    val visibilityDegraded: Boolean = false,
 )
 
 internal data class BytecodeAnalysisIndex(
@@ -259,4 +279,11 @@ internal data class StaticAnalysisReport(
     val sourceIndexDegradations: List<String> = emptyList(),
     /** 与 [BytecodeAnalysisIndex.suppressedMissingInjections] 对应，随报告落盘以便事后追溯。 */
     val suppressedMissingInjections: List<String> = emptyList(),
+    /**
+     * 因扫描根可见性受限（`taboolib.subproject = true`）而被降级为 WARNING 的依赖可见性诊断。
+     *
+     * 与另外两项同类：降级是「结论变化」的一类出口，必须随报告落盘，
+     * 否则「某条 error 为什么没拦住构建」在报告里无从解释。
+     */
+    val visibilityDegradations: List<String> = emptyList(),
 )

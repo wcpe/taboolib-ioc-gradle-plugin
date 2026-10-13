@@ -89,6 +89,7 @@ class TaboolibIocPlugin : Plugin<Project> {
             // 任务状态才能被 Gradle 配置缓存序列化。
             applyDoctorInputs(doctorTask, extension, resolver, resolvedConfiguration, backendResult)
             applyVerificationInputs(verifyTask, extension, resolver, resolvedConfiguration, backendResult)
+            applyAnalysisInputs(analysisTask, resolver, resolvedConfiguration)
             attachVerificationHooks(project, verifyTask)
         }
     }
@@ -192,6 +193,32 @@ class TaboolibIocPlugin : Plugin<Project> {
                 // 读不到实际 relocate 时不设置该属性（@Optional），执行阶段据此判定为「尚未生效」。
                 snapshot.actualRelocation?.let { actual -> task.actualRelocation.set(actual) }
             }
+        }
+    }
+
+    /**
+     * 把「本工程是否为 Taboolib 子模块」固化到诊断任务。
+     *
+     * 子模块（`taboolib.subproject = true`）的扫描根**天然看不到其他被一并打包的模块**，
+     * 因此依赖可见性类诊断（`missing-bean` 等）会假阳性阻断构建。这里把该事实传给任务，
+     * 由引擎据此降级这些规则（见 `StaticDiagnosisEngine` 的 `limitedScanVisibility`）——
+     * 注意是**降级而非跳过**：结构性规则在本模块内仍可判定，必须保持拦截。
+     *
+     * 该快照必须在配置阶段采集：执行阶段读 `Task.project` 会破坏配置缓存可序列化性。
+     */
+    private fun applyAnalysisInputs(
+        analysisTask: TaskProvider<AnalyzeTaboolibIocBeansTask>,
+        resolver: TaboolibIocResolver,
+        resolution: Result<ResolvedIocConfiguration>,
+    ) {
+        // 与 verify / doctor 使用同一份快照口径，避免两处结论不一致。
+        // 解析失败时退回 resolver 兜底，保证执行阶段仍能取到正确的可见性事实。
+        // 快照来源字段仍叫 `skipBecauseSubproject`（组装/校验层是真跳过），
+        // 但传给本任务时语义是「扫描根可见性受限」，故此处按任务的属性名命名，避免误读成跳过。
+        val limitedScanVisibility = resolution.getOrNull()?.skipBecauseSubproject
+            ?: resolver.isTaboolibSubproject()
+        analysisTask.configure { task ->
+            task.limitedScanVisibility.set(limitedScanVisibility)
         }
     }
 

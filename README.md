@@ -359,9 +359,49 @@ taboolibIoc {
 
 > 可选规则：设置项目属性 `taboolib.ioc.forbidComponentAnnotation=true` 时，检测到 `@Component` 会额外产生 `forbidden-component-annotation` 的 warning（用于团队约定「只用 `@Service`/`@Repository`/`@Inject`」）。
 
+> **`taboolib.ioc.manualBeans`：声明运行期手动注册的 Bean 类型**（逗号分隔的 FQCN，通常即被注入的接口）。
+> `BeanContainer.registerBean(name, instance)` 是受支持的公开装配路径，典型场景是**需要外部参数、
+> 无法自动装配**的构件——例如平台实现需要 `Plugin` 实例，只能由插件壳显式构造后注册。
+> 这类 Bean 在字节码里没有组件注解、静态扫描看不到，未声明时所有依赖它的注入点都会被误报
+> `missing-bean`（ERROR，默认阻断构建）。声明后即放行，且**只放行被声明的类型**，不影响其他缺失依赖的判定。
+> 与 `taboolib.ioc.knownScopes` 同一范式：静态无法推断的事实，由使用方显式声明。未声明时行为不变。
+>
+> 匹配语义是「**类型名精确等值 + 两侧规范化**」，不是可赋值判定。声明值与注入点上写的类型都会先规范化，
+> 因此下列写法都能命中：嵌套类的源码写法 `com.x.Outer.Inner` 与字节码写法 `com.x.Outer$Inner`（`$` 统一折成 `.`）、
+> 数组的 `com.x.Foo` 与 `com.x.Foo[]`（剥掉数组维度）、带泛型实参的 `com.x.Foo<T>`（剥掉实参）、
+> 带可空标记的 `com.x.Foo?`（剥掉 `?`），以及仅大小写不同的写法 —— 大小写不敏感是刻意容错：
+> 声明失效不会报错，用户只会看到一条被归因到别处的 error，极难定位。
+> 规范化只做上述折叠，**不做类型层次推导**：声明的必须是**注入点上写的那个类型本身**。
+> 若注入点声明的是接口/父类型，就必须写该接口/父类型的 FQCN，写实现类**不会**命中。
+> 唯一不放行的是**泛型实参不匹配**的 `missing-bean`（仍为 ERROR）：该声明的语法是纯 FQCN 列表、
+> **无法表达泛型实参**，没有能力消除这份歧义；且该错误的真实后果是运行期抛 `ClassCastException`，属硬错误。
+
 > **AOP 静态诊断规则组**（本版本新增）：`pointcut-target-not-found`、`aop-private-method-pointcut`、`aop-static-method-pointcut`、`aop-target-not-proxied`、`aop-factory-bean-interface-return` 默认均为 WARNING；其中 `aop-factory-bean-interface-return` 在 `weaving=true` 时降为 INFO（只作提示、不阻断）。`advice-signature-invalid` 视通知类型区分：`@Around` 为 ERROR，`@AfterReturning`/`@AfterThrowing` 为 WARNING。这类问题在运行时要么静默失效、要么导致插件 `enable` 失败，编译期即可拦截。
 
 同名类出现在多个扫描根（如同时存在于 compileClasspath 与 `taboo` 依赖）时会按「项目输出优先」去重，不产生假阳性。
+
+> **多模块工程（`taboolib.subproject = true`）的可见性降级**：子模块只随组装层打包，其扫描根
+> （本模块编译输出 + 本模块 classpath + 本模块 `taboo` 配置）**看不到其他被一并打包的模块**，
+> 因此「只依赖中立契约、实现位于平台模块」这类合法注入点会被判为缺失 Bean。
+> 此时依赖可见性诊断会**按成因**决定是否降级，判据取自诊断自身携带的事实，而不是规则名命中：
+>
+> - **一个可赋值候选都没看见**（`candidateBeans` 为空）→ **降级为 WARNING**，消息中注明原因。
+>   候选完全可能整体位于其他模块，该结论本就不成立。适用：无候选的 `missing-bean`、
+>   无同名 Bean 的 `named-bean-not-found`（该分支的候选恒为空）。
+> - **候选确实被扫到了，但其条件判为不满足** → 同样**降级为 WARNING**。条件求值也看不见扫描根
+>   之外：`@ConditionalOnClass` 走类索引 + 扫描 ClassLoader、`@ConditionalOnBean` 只看本模块的
+>   Bean 列表，目标类/Bean 位于其他模块时就会被误判为不成立，并连锁产出 `missing-bean`。
+>   注意这类诊断的候选列表**非空**，是单看候选是否为空会漏掉的一类。
+> - **其余情形保持 ERROR**（候选来自本模块，属可本地判定的事实）：泛型实参不匹配（运行期会抛
+>   `ClassCastException`，属必须拦截的硬错误）、限定名称对应的 Bean 类型不兼容
+>   （`named-bean-type-mismatch`，此时同名 Bean 已在本地）、本地存在多个候选
+>   （重复 `@Primary` / 未限定的多候选，属装配歧义）。
+>
+> 结构性规则（构造器不可解析、类型不可实例化、生命周期签名非法、重复 Bean 名、切点表达式非法等）
+> **保持 ERROR** —— 它们只依赖本模块自身字节码，与跨模块可见性无关。
+> 降级记录随报告落盘到 `visibilityDegradations` 便于追溯，构建日志也会输出一行摘要说明本次有多少条被降级
+> （降级会改变门禁行为，默认就该被看见）。跨模块依赖是否真的缺失，以**组装层**
+> （`subproject = false`，经 `taboo` 能看到全部模块）的诊断为准。
 
 Bean 注解识别范围：
 

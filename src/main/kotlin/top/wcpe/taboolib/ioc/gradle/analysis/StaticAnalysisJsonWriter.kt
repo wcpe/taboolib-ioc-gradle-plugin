@@ -20,6 +20,7 @@ internal object StaticAnalysisJsonWriter {
             // 抑制与降级随报告落盘：报告里少了某条诊断时，这两项能说明原因，不必再靠猜。
             "sourceIndexDegradations" to sourceIndexDegradations,
             "suppressedMissingInjections" to suppressedMissingInjections,
+            "visibilityDegradations" to visibilityDegradations,
             "beanIndex" to beanIndex.map { bean ->
                 linkedMapOf(
                     "ownerClassName" to bean.ownerClassName,
@@ -89,6 +90,10 @@ internal object StaticAnalysisJsonWriter {
                     "dependencyType" to diagnostic.dependencyType,
                     "message" to diagnostic.message,
                     "candidateBeans" to diagnostic.candidateBeans,
+                    // 直接落盘降级标记：顶层 `visibilityDegradations` 只有拼接出来的字符串，
+                    // 想在报告里判断「这条 warning 是真 warning 还是降级来的」就得反解字符串格式，
+                    // 格式一变即失效。这里给结构化字段，使两者可稳定交叉对照。
+                    "visibilityDegraded" to diagnostic.visibilityDegraded,
                 )
             },
         )

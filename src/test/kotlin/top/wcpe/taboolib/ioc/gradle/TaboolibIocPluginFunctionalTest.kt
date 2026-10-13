@@ -277,6 +277,105 @@ class TaboolibIocPluginFunctionalTest {
         assertFalse(entries.contains("com/example/root/ioc/SampleService.class"))
     }
 
+    /**
+     * 子模块端到端：`taboolib.subproject = true` 时插件把「本工程是子模块」写进任务的
+     * `limitedScanVisibility` 输入，于是跨模块缺失依赖被降级为 warning，**默认的
+     * `analysisFailOnError=true` 不再阻断构建**。
+     *
+     * 场景不复用 `includeStaticDiagnosisSamples`：那份样例里还夹带 `missing-inject-annotation`
+     * 等与可见性无关的 ERROR，它们在子模块下仍必须拦截，会把「构建成功」这条断言变成
+     * 「因为开了别的开关才成功」的假绿。这里只注入跨模块缺失依赖这一个场景，
+     * 让构建成功与否**只**由降级决定。
+     */
+    @Test
+    @DisplayName("子模块下跨模块缺失依赖降级为警告，默认错误门禁不再阻断构建")
+    fun subprojectDowngradesCrossModuleMissingBeanAndKeepsBuildGreen() {
+        val project = FunctionalTestProject(tempDir.resolve("subproject-static-diagnosis")).writeFixture(
+            FixtureOptions(
+                // 必须应用 taboolib 插件：`taboolib.subproject = true` 由它的扩展承载，
+                // 插件正是从该扩展读取「本工程是子模块」这一事实。
+                applyMockTaboolib = true,
+                autoTakeover = false,
+                includeIocLibrary = false,
+                localProjectPath = null,
+                taboolibSubproject = true,
+                // 刻意保持 analysisFailOnError 默认（true）：本用例要验证的就是「error 不再产生」。
+            ),
+        )
+        writeCrossModuleMissingBeanSources(project)
+
+        val result = project.build(":consumer:analyzeTaboolibIocBeans")
+        val report = project.readRelativeFile("consumer/build/reports/taboolib-ioc/static-diagnosis.json")
+
+        assertEquals(
+            TaskOutcome.SUCCESS,
+            result.task(":consumer:analyzeTaboolibIocBeans")?.outcome,
+            "子模块里跨模块缺失依赖不成立，默认 error 门禁不得阻断构建",
+        )
+        assertContains(report, "\"errorCount\": 0")
+        assertContains(report, "\"visibilityDegradations\": [")
+        assertContains(report, "fixture.subproject.GhostConsumer#constructor[0]")
+        // 该诊断本身仍要落盘（只是降级），否则「不阻断」会被误读成「没检出」。
+        assertContains(report, "fixture.subproject.GhostService")
+        // 降级改变门禁行为，必须有一条人能看到的摘要，而不是只在报告里留痕。
+        assertContains(result.output, "因扫描根可见性受限")
+        assertContains(result.output, "visibilityDegradations")
+    }
+
+    /**
+     * 反向对照：**同一份源码**在非子模块（组装层）下仍必须被 error 门禁拦下。
+     *
+     * 除 `taboolib.subproject` 外其余配置与上一条用例完全一致——控制到只有一个变量，
+     * 否则「子模块构建成功」无法区分是降级生效，还是规则被整体改弱。
+     */
+    @Test
+    @DisplayName("非子模块下同一场景仍被默认错误门禁拦下")
+    fun assemblyProjectKeepsCrossModuleMissingBeanAsError() {
+        val project = FunctionalTestProject(tempDir.resolve("assembly-static-diagnosis")).writeFixture(
+            FixtureOptions(
+                applyMockTaboolib = true,
+                autoTakeover = false,
+                includeIocLibrary = false,
+                localProjectPath = null,
+                taboolibSubproject = false,
+            ),
+        )
+        writeCrossModuleMissingBeanSources(project)
+
+        val result = project.build(":consumer:analyzeTaboolibIocBeans", expectFailure = true)
+        val report = project.readRelativeFile("consumer/build/reports/taboolib-ioc/static-diagnosis.json")
+
+        assertContains(result.output, "failOnError=true")
+        assertContains(result.output, "missing-bean")
+        assertContains(report, "\"errorCount\": 1")
+        assertContains(report, "\"visibilityDegradations\": []")
+    }
+
+    /**
+     * 注入「本模块内的 `@Component` 注入了本模块内无任何实现可赋值的接口」这一场景。
+     *
+     * 注解按**简单名**识别，因此本地声明最小同名注解即可，无需依赖 ioc-lib
+     * （与 `analyzeTaboolibIocBeans passes for valid injection` 的写法一致）。
+     */
+    private fun writeCrossModuleMissingBeanSources(project: FunctionalTestProject) {
+        project.writeSourceFile(
+            "consumer/src/main/java/fixture/subproject/Annotations.java",
+            """
+            package fixture.subproject;
+            import java.lang.annotation.*;
+            @Retention(RetentionPolicy.CLASS) @Target(ElementType.TYPE) @interface Component {}
+            """.trimIndent(),
+        )
+        project.writeSourceFile(
+            "consumer/src/main/java/fixture/subproject/GhostBeans.java",
+            """
+            package fixture.subproject;
+            interface GhostService {}
+            @Component class GhostConsumer { GhostConsumer(GhostService ghostService) {} }
+            """.trimIndent(),
+        )
+    }
+
     @Test
     fun analyzeTaskWritesRequestedStaticDiagnosisReport() {
         val project = FunctionalTestProject(tempDir.resolve("static-diagnosis")).writeFixture(
@@ -388,6 +487,45 @@ class TaboolibIocPluginFunctionalTest {
         assertContains(problemsReport, "missing-bean")
         assertContains(problemsReport, "Missing Inject Annotation")
         assertContains(problemsReport, "missing-inject-annotation")
+    }
+
+    /**
+     * 降级诊断必须改写「修复建议」，否则 Problems 报告里 `details` 与 `solution` 自相矛盾。
+     *
+     * 降级后的 message 说的是「无法据此判定该依赖是否真的缺失」，若建议仍是按规则取的
+     * 「补充可扫描且类型兼容的 Bean」，就会把用户引去修一个**可能根本不存在**的缺陷。
+     * 这里断言子模块场景的 Problems 报告不含那句按规则生成的建议文案。
+     */
+    @Test
+    @DisplayName("降级诊断的修复建议不再提示去补 Bean（避免与消息自相矛盾）")
+    fun downgradedDiagnosticDoesNotTellUserToAddBean() {
+        val project = FunctionalTestProject(tempDir.resolve("subproject-solution-text")).writeFixture(
+            FixtureOptions(
+                applyMockTaboolib = true,
+                autoTakeover = false,
+                includeIocLibrary = false,
+                localProjectPath = null,
+                taboolibSubproject = true,
+            ),
+        )
+        writeCrossModuleMissingBeanSources(project)
+
+        // 打开 failOnWarning 让降级后的 warning 也走到 Problems 上报与构建失败，确保报告被产出。
+        project.build(
+            ":consumer:analyzeTaboolibIocBeans",
+            "-P",
+            "taboolib.ioc.analysis.fail-on-warning=true",
+            expectFailure = true,
+        )
+        val problemsReport = project.readRelativeFile("build/reports/problems/problems-report.html")
+
+        assertContains(problemsReport, "Taboolib IoC")
+        // 建议须指向「以组装层为准」，而不是让用户去补一个可能本就存在的 Bean。
+        assertContains(problemsReport, "以组装层")
+        assertFalse(
+            problemsReport.contains("补充可扫描且类型兼容的 Bean"),
+            "降级诊断不得沿用按规则生成的建议，否则会与 message 里「无法判定是否真的缺失」矛盾",
+        )
     }
 
     @Test

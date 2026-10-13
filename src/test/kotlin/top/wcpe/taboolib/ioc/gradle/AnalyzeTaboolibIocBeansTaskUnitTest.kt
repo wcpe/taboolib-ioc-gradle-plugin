@@ -4,6 +4,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -243,6 +244,153 @@ class AnalyzeTaboolibIocBeansTaskUnitTest {
         )
     }
 
+
+    /**
+     * 任务层把 `limitedScanVisibility` 确实交给了引擎：**同一个输入**在开启该输入时，
+     * 「因一个候选都没看见」而产生的 `missing-bean` 必须落盘为 `warning`。
+     *
+     * 场景照搬同目录夹具里既有的 `MissingBeanConsumer` 写法（`@Component` 的构造器注入了
+     * 本模块内没有任何实现可赋值的接口），只是把跨模块缺失依赖单独摘出来编译：
+     * 既有全量夹具里还含 `missing-inject-annotation` 这类**与可见性无关**的 ERROR，
+     * 无法用 `errorCount == 0` 守住「降级只作用于此场景」。
+     */
+    @Test
+    fun downgradesMissingBeanWhenLimitedScanVisibilityEnabled() {
+        val fixtureRoot = tempDir.resolve("visibility-limited")
+        val report = generateReportForCrossModuleMissingBean(fixtureRoot, limitedScanVisibility = true)
+
+        val missingBeanSeverities = severitiesByRule(report).filter { it.second == "missing-bean" }
+        assertEquals(
+            listOf("warning"),
+            missingBeanSeverities.map { it.first },
+            "子模块的扫描根看不到其他模块的类，跨模块缺失依赖不成立，必须降级为 warning",
+        )
+        // 该诊断的依赖类型正是本模块内无实现的接口：确认夹具确实触发了目标场景。
+        assertContains(report, "fixture.visibility.GhostService")
+        assertContains(report, "\"errorCount\": 0")
+        // 降级必须随报告留痕：否则「报告里为什么少了这条 error」无从追溯。
+        assertContains(report, "\"visibilityDegradations\": [")
+        assertContains(report, "fixture.visibility.GhostConsumer#constructor[0]")
+        // 结构化标记必须同时落盘：否则想在报告里判断「这条 warning 是降级来的还是本来就有的」，
+        // 只能反解上面那条拼接字符串，格式一改即失效。
+        assertContains(report, "\"visibilityDegraded\": true")
+    }
+
+    /**
+     * 对照组：**同一份输入**，不设置 `limitedScanVisibility`（按 `false` 处理）时必须仍落盘为
+     * `error`，且 `visibilityDegradations` 为空。
+     *
+     * 这条证明降级只由该输入驱动，而不是把 `missing-bean` 规则整体改弱了——否则组装层的真实
+     * 缺失依赖也会被静默放过。
+     */
+    @Test
+    fun keepsMissingBeanAsErrorWhenLimitedScanVisibilityNotSet() {
+        val fixtureRoot = tempDir.resolve("visibility-normal")
+        val report = generateReportForCrossModuleMissingBean(fixtureRoot, limitedScanVisibility = null)
+
+        val missingBeanSeverities = severitiesByRule(report).filter { it.second == "missing-bean" }
+        assertEquals(
+            listOf("error"),
+            missingBeanSeverities.map { it.first },
+            "未开启可见性受限时，缺失依赖是真实错误，必须保持 error 以拦截构建",
+        )
+        assertContains(report, "\"errorCount\": 1")
+        assertContains(report, "\"visibilityDegradations\": []")
+        // 对照组里不得出现降级标记：证明该字段真的由降级驱动，而不是恒为 true。
+        assertContains(report, "\"visibilityDegraded\": false")
+    }
+
+    /**
+     * 编译「本模块内的 `@Component` 注入了本模块内没有任何实现可赋值的接口」这一跨模块缺失依赖场景。
+     *
+     * 有意**只**放这一个场景：整份样例夹具里还夹带别的 ERROR（如 `missing-inject-annotation`），
+     * 会把「降级后 errorCount 是否为 0」这条断言污染成假绿。
+     */
+    private fun compileCrossModuleMissingBeanFixture(rootDir: Path): Path {
+        return DiagnosticRulesFixtureSources.compileJavaSources(
+            rootDir,
+            mapOf(
+                "fixture/visibility/Component.java" to annotationSource("Component", "TYPE"),
+                "fixture/visibility/GhostService.java" to """
+                    package fixture.visibility;
+
+                    interface GhostService {}
+                """.trimIndent(),
+                "fixture/visibility/GhostConsumer.java" to """
+                    package fixture.visibility;
+
+                    @Component
+                    class GhostConsumer {
+                        GhostConsumer(GhostService ghostService) {}
+                    }
+                """.trimIndent(),
+            ),
+        )
+    }
+
+    /**
+     * 用该场景跑一次任务并返回报告文本。
+     *
+     * @param limitedScanVisibility `null` 表示**完全不设置**该输入（对照组的真实形态：
+     *   非子模块工程由插件传 false，未应用插件时属性无值，两者都必须保持 ERROR）。
+     */
+    private fun generateReportForCrossModuleMissingBean(
+        rootDir: Path,
+        limitedScanVisibility: Boolean?,
+    ): String {
+        val classesDir = compileCrossModuleMissingBeanFixture(rootDir)
+        val project = ProjectBuilder.builder()
+            .withName("analysis-visibility")
+            .withProjectDir(Files.createTempDirectory("analysis-visibility").toFile())
+            .build()
+
+        val task = project.tasks.create("analyzeTaboolibIocBeans", AnalyzeTaboolibIocBeansTask::class.java)
+        task.classDirectories.from(classesDir.toFile())
+        task.sourceDirectories.from(rootDir.resolve("src").toFile())
+        task.failOnError.set(false)
+        task.failOnWarning.set(false)
+        task.projectPath.set(project.path)
+        limitedScanVisibility?.let { task.limitedScanVisibility.set(it) }
+        val reportFile = rootDir.resolve("report.json").toFile()
+        task.reportFile.set(reportFile)
+
+        task.generateReport()
+
+        return reportFile.readText()
+    }
+
+    /**
+     * 从报告 JSON 文本里按出现顺序取出每条诊断的 (severity, rule)。
+     *
+     * 报告是固定键序的对象数组（`severity` 紧邻 `rule`），因此按文本抽取足够精确，
+     * 又不必为断言引入 JSON 解析依赖——与本文件其余「读报告文本断言」的写法一致。
+     */
+    private fun severitiesByRule(report: String): List<Pair<String, String>> =
+        Regex("\"severity\": \"([a-z]+)\",\\s*\\n\\s*\"rule\": \"([^\"]+)\"")
+            .findAll(report)
+            .map { match -> match.groupValues[1] to match.groupValues[2] }
+            .toList()
+
+    /** 与夹具同款的注解源码：诊断按**简单名**识别注解，因此本地最小定义即可。 */
+    private fun annotationSource(name: String, targets: String): String {
+        val targetList = targets.split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(", ") { "ElementType.$it" }
+        return """
+            package fixture.visibility;
+
+            import java.lang.annotation.ElementType;
+            import java.lang.annotation.Retention;
+            import java.lang.annotation.RetentionPolicy;
+            import java.lang.annotation.Target;
+
+            @Retention(RetentionPolicy.CLASS)
+            @Target({$targetList})
+            public @interface $name {
+            }
+        """.trimIndent()
+    }
 
     @Test
     fun failsWhenErrorGateEnabled() {
