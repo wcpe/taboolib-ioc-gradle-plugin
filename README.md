@@ -64,12 +64,12 @@
 ```groovy
 plugins {
     id 'io.izzel.taboolib' version '2.0.38-wcpe.1'
-    id 'top.wcpe.taboolib.ioc' version '0.0.11'
+    id 'top.wcpe.taboolib.ioc' version '0.2.0'
 }
 ```
 
 > **必要前置：仓库声明。** 插件为 Plugin Marker 发布的 `top.wcpe.taboolib.ioc` 在官方 Gradle Plugin Portal 上**尚未上架**，
-> 上述 `plugins { id ... version ... }` 片段**单独照抄会失败**（`Plugin [id: 'top.wcpe.taboolib.ioc', version: '0.0.11'] was not found`）。
+> 上述 `plugins { id ... version ... }` 片段**单独照抄会失败**（`Plugin [id: 'top.wcpe.taboolib.ioc', version: '0.2.0'] was not found`）。
 > 必须在 `settings.gradle` / `settings.gradle.kts` 的 `pluginManagement { repositories { ... } }` 中声明自建 Maven
 > `https://maven.wcpe.top/repository/maven-releases/`（仓库内 `example/settings.gradle.kts` 即为此写法）：
 
@@ -87,7 +87,7 @@ pluginManagement {
     }
 
     plugins {
-        id("top.wcpe.taboolib.ioc") version "0.0.11"
+        id("top.wcpe.taboolib.ioc") version "0.2.0"
     }
 }
 ```
@@ -106,7 +106,7 @@ pluginManagement {
     }
 
     plugins {
-        id 'top.wcpe.taboolib.ioc' version '0.0.11'
+        id 'top.wcpe.taboolib.ioc' version '0.2.0'
     }
 }
 ```
@@ -148,7 +148,7 @@ Kotlin DSL：
 plugins {
     kotlin("jvm") version "1.9.25"
     id("io.izzel.taboolib") version "2.0.38-wcpe.1"
-    id("top.wcpe.taboolib.ioc") version "0.0.11"
+    id("top.wcpe.taboolib.ioc") version "0.2.0"
 }
 
 group = "com.example.demo"
