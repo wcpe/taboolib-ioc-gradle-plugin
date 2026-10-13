@@ -4,9 +4,9 @@
 
 ## 前置条件
 
-- JDK 21+（插件本体仍以 Java 17 toolchain 编译；第 2 步的 `./gradlew test` 会连带跑
-  `plugin-integration-tests`，其 fixture 依赖的 `mc-testkit` 模块元数据要求 JVM 21+，
-  只用 17 会在配置期报 `Dependency requires at least JVM runtime version 21`）
+- JDK 17+（插件本体以 Java 17 toolchain 编译；第 2 步的 `./gradlew test` 会连带跑
+  `plugin-integration-tests`，其嵌套构建在 JDK 17 下即可跑通 —— fixture 依赖的
+  `mc-testkit` 自 0.15.0 起要求 JVM 17。CI 仍同时安装 17 与 21 以覆盖更高版本的运行时兼容性）
 - Gradle 8.x
 - 远端 Maven 仓库凭据（可选）
 - Plugin Portal 密钥（可选）

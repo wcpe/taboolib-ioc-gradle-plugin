@@ -3,7 +3,7 @@ plugins {
     id 'org.jetbrains.kotlin.jvm' version '1.9.25'
     id 'io.izzel.taboolib' version '2.0.38-wcpe.1'
     id 'top.wcpe.taboolib.ioc'
-    id 'top.wcpe.mc-testkit' version '0.8.0'
+    id 'top.wcpe.mc-testkit' version '0.15.0'
 }
 
 group = 'fixture.server.plugin'
@@ -11,7 +11,7 @@ version = '1.0.0'
 
 repositories {
     // 顺序敏感（本机代理环境实测结论）：
-    // - TabooLib 2.0.38-wcpe.1 / mc-testkit 0.8.0 / harness-core 0.1.0 只在 wcpe maven-releases，
+    // - TabooLib 2.0.38-wcpe.1 / mc-testkit 0.15.0 / harness-core 0.1.0 只在 wcpe maven-releases，
     //   maven-public 不聚合（实测 404），故显式加 releases 并前置；
     // - mavenLocal() 可能被 _remote.repositories 钉住半落盘模块，故后移，让可达镜像先行兜底。
     maven { url = uri('https://maven.wcpe.top/repository/maven-releases/') }

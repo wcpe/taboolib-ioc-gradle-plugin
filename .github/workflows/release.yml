@@ -93,10 +93,9 @@ jobs:
           # 确保「被测提交」就是「将被发布的提交」。
           ref: ${{ github.event.inputs.tag || github.ref }}
 
-      # Gradle 守护进程与嵌套构建必须跑在 JDK 21+：被测 fixture 经 GradleRunner 嵌套构建，
-      # 其依赖 mc-testkit 的 Gradle 模块元数据要求 JVM 21+（Java 17 会在配置期报
-      # "Dependency requires at least JVM runtime version 21"）。
-      # 插件本体仍用 Java 17 toolchain 编译，故 17 也要装。后装的 21 成为 JAVA_HOME。
+      # 同时装 17 与 21：17 是插件本体的 toolchain，也是嵌套 GradleRunner 构建的基线
+      # （mc-testkit 自 0.15.0 起要求 JVM 17）；21 用于覆盖更高版本的运行时兼容性，非硬性要求。
+      # 后安装的 21 成为 JAVA_HOME。
       - name: Set up Java 17 (compile toolchain)
         uses: actions/setup-java@v4
         with:
@@ -120,7 +119,7 @@ jobs:
         run: ./gradlew build ciTest --no-daemon --stacktrace
 
   # ── 构建并发布 Release ───────────────────────────────────────────────────
-  # 只建 GitHub Release 并附插件 jar；Maven 发布仍由维护者人工执行（本工作流绝不 publish 到远端）。
+  # 建 GitHub Release 并附插件 jar，同时发布到远端 Maven 仓库（凭据取自仓库密钥）。
   build-and-release:
     name: Build & Publish Release
     runs-on: ubuntu-latest
@@ -180,6 +179,8 @@ jobs:
         run: ./gradlew build -x test --no-daemon
 
       # ── 收集产物（含 jar 内容校验）──────────────────────────────────────
+      # 刻意排在 Maven 发布之前：maven-releases 是不可变仓库，一旦推上去就无法覆盖同名版本。
+      # 若先发布再校验，一个空壳 jar 会在校验失败前就已被推上去，只能靠改版本号补救。
       - name: Collect artifacts
         id: artifacts
         shell: bash
@@ -217,6 +218,27 @@ jobs:
           echo "Found artifacts:"
           printf '%s\n' "${MAIN_JAR}"
           printf '%s\n' "${SOURCES_JAR}"
+
+      # ── 发布到远端 Maven 仓库 ───────────────────────────────────────────
+      # 仓库地址由版本号决定（见 build.gradle.kts 的 publishing 配置）：
+      # 含 -SNAPSHOT 走 maven-snapshots，不含走 maven-releases。
+      #
+      # 凭据经仓库密钥注入为 Gradle 属性（ORG_GRADLE_PROJECT_ 前缀）：构建脚本用 findProperty
+      # 读取，只认 Gradle 属性，裸环境变量它看不到。照写裸名会静默回退成空串、以匿名凭据发布
+      # ——那会以 401 收场，但若仓库放开匿名写就会变成「悄悄发了个错包」，故此处先显式校验非空。
+      - name: Publish to remote Maven repository
+        shell: bash
+        env:
+          ORG_GRADLE_PROJECT_WCPE_MAVEN_USERNAME: ${{ secrets.WCPE_MAVEN_USERNAME }}
+          ORG_GRADLE_PROJECT_WCPE_MAVEN_PASSWORD: ${{ secrets.WCPE_MAVEN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ORG_GRADLE_PROJECT_WCPE_MAVEN_USERNAME}" ] || [ -z "${ORG_GRADLE_PROJECT_WCPE_MAVEN_PASSWORD}" ]; then
+            echo "::error::缺少仓库密钥 WCPE_MAVEN_USERNAME / WCPE_MAVEN_PASSWORD，已中止发布（拒绝以匿名凭据发布）。"
+            exit 1
+          fi
+          # 明确只发 Maven 仓库，不带 publishToMavenLocal（本地仓库对 CI 无意义）。
+          ./gradlew publish --no-daemon
 
       # ── 生成 Release notes：Maven 坐标块 + CHANGELOG 段落 + 对比链接 ──────
       - name: Generate release notes
@@ -260,7 +282,7 @@ jobs:
             echo "- 插件本体：\`top.wcpe.taboolib.ioc:taboolib-ioc-gradle-plugin:${VERSION}\`"
             echo "- Maven 仓库：\`https://maven.wcpe.top/repository/maven-releases/\`"
             echo ""
-            echo "> 说明：本 Release 仅提供 GitHub 产物（插件 jar / 源码 jar）；Maven 仓库发布由维护者手动执行。"
+            echo "> 说明：本 Release 提供 GitHub 产物（插件 jar / 源码 jar）；同一版本已由工作流发布至上述 Maven 仓库。"
             echo ""
             echo "---"
             echo ""

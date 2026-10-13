@@ -43,7 +43,7 @@
 | 场景 | 要求 |
 | --- | --- |
 | 应用本插件的 consumer 工程 | **JDK 17+**；已验证 Gradle 8.9 ~ 8.14.4 |
-| 构建 / 测试本仓库自身 | **JDK 21+**（见下方说明） |
+| 构建 / 测试本仓库自身 | **JDK 17+** |
 
 本仓库已验证通过的组合：
 
@@ -52,7 +52,7 @@
 - Kotlin JVM Plugin：1.9.25
 - `io.izzel.taboolib` Gradle 插件：2.0.38-wcpe.1
 
-> **为什么本仓库构建需要 JDK 21+**：插件本体仍以 Java 17 toolchain 编译，但运行构建的 Gradle 守护进程与嵌套 `GradleRunner` 构建需要 JDK 21+。被测 fixture 依赖的 `mc-testkit` 模块元数据要求 JVM 21+，在 Java 17 下会在配置期直接报 `Dependency requires at least JVM runtime version 21`。CI 因此同时安装 17 与 21，后安装的 21 成为 `JAVA_HOME`。
+> **关于 JDK 版本**：插件本体以 Java 17 toolchain 编译，本仓库的构建与测试（含 `plugin-integration-tests` 的嵌套 `GradleRunner` 构建）在 **JDK 17 下即可跑通**。CI 仍同时安装 17 与 21 —— 21 用于覆盖更高版本的运行时兼容性，不是硬性要求。
 
 当前限制：
 
@@ -473,7 +473,7 @@ public synthetic String greet$ioc$original(String name) { /* 原方法体原样�
 - Kotlin JVM Plugin：1.9.25
 - `io.izzel.taboolib` Gradle 插件：2.0.38-wcpe.1
 
-> **构建/测试需 JDK 21+**：插件本体仍以 Java 17 toolchain 编译，但运行构建的 Gradle 守护进程与嵌套 `GradleRunner` 构建需 JDK 21+。被测 fixture 依赖的 `mc-testkit` 模块元数据要求 JVM 21+，在 Java 17 下会在配置期直接报 `Dependency requires at least JVM runtime version 21`（CI 因此同时安装 17 与 21，后装的 21 成为 `JAVA_HOME`）。
+> **构建/测试需 JDK 17+**：插件本体以 Java 17 toolchain 编译，构建与测试（含嵌套 `GradleRunner` 构建）在 JDK 17 下即可跑通。CI 仍同时安装 17 与 21 以覆盖运行时兼容性，21 非硬性要求。
 
 验证方式：
 
@@ -541,7 +541,7 @@ taboolibIoc {
 
 ### `Dependency requires at least JVM runtime version 21`
 
-在 Java 17 下运行构建时出现 —— Gradle 守护进程与嵌套构建需要 JDK 21+（插件本体仍以 17 toolchain 编译）。把 `JAVA_HOME` 切到 JDK 21+ 重跑。
+该报错来自 **`mc-testkit 0.8.0 及更早版本`**（其 Gradle 模块元数据要求 JVM 21+）。本仓库已升级至 `0.15.0`（要求 JVM 17），正常情况不会再遇到。若你在自建 fixture 中仍固定旧版 `mc-testkit`，把 `JAVA_HOME` 切到 JDK 21+，或升级 `mc-testkit` 即可。
 
 ### 目标包无法推导
 
