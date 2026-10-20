@@ -450,10 +450,24 @@ internal object BytecodeBeanIndexBuilder {
         return runCatching { Type.getType(trimmed).className }.getOrDefault(trimmed)
     }
 
+    /**
+     * 解析反射元数据，失败时回退到 [defaultValue]，绝不让分析任务因此中断。
+     *
+     * 必须同时捕获 [ClassNotFoundException]：`Class.forName` 找不到类时抛的是它，
+     * 而它**不是** [LinkageError] 的子类（两者互不相干），漏掉会让异常穿透。
+     *
+     * 典型触发场景：多版本 JAR（MRJAR）里只存在于 `META-INF/versions/N/` 下的类。
+     * reactor-core 的 `BoundedElasticThreadPerTaskScheduler$SchedulerTask` 即如此——
+     * 它只存在于 `META-INF/versions/21/`，在低于 21 的运行时用普通 `Class.forName`
+     * 根本看不到，于是分析注入点泛型元数据时抛 CNFE 使整个任务失败。
+     * 这类类本就只用于元数据比对，取不到时按「未知类型」处理即可。
+     */
     private fun <T> safelyResolveMetadata(defaultValue: T, block: () -> T): T {
         return try {
             block()
         } catch (_: LinkageError) {
+            defaultValue
+        } catch (_: ClassNotFoundException) {
             defaultValue
         } catch (_: TypeNotPresentException) {
             defaultValue

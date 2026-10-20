@@ -606,4 +606,61 @@ class BytecodeBeanIndexBuilderUnitTest {
             }
         """.trimIndent()
     }
+
+    /**
+     * 依赖里存在「只可解析于更高运行时」的类时，分析任务不能失败。
+     *
+     * 事故场景：reactor-core 的 `BoundedElasticThreadPerTaskScheduler$SchedulerTask`
+     * 仅存在于 `META-INF/versions/21/`（多版本 JAR），在低于 21 的运行时用普通
+     * `Class.forName` 取不到，抛出的 `ClassNotFoundException` 并不是 `LinkageError`
+     * 的子类，此前未被 `safelyResolveMetadata` 捕获，直接让 `analyzeTaboolibIocBeans` 失败。
+     *
+     * 这里用「类本身存在、但其泛型父类型指向不可解析的类名」复现同一路径：
+     * 反射解析泛型元数据时必然触发 `ClassNotFoundException`，任务须照常完成。
+     */
+    @Test
+    @DisplayName("依赖类无法加载时分析任务照常完成，不得抛出 ClassNotFoundException")
+    fun toleratesUnloadableDependencyClass() {
+        val sourceDir = tempDir.resolve("unloadable-src")
+        val classesDir = tempDir.resolve("unloadable-classes")
+        sourceDir.createDirectories()
+        classesDir.createDirectories()
+        // Base<T> 存在；Holder 继承 Base<Ghost>，而 Ghost 永不提供
+        sourceDir.resolve("fixture/unloadable").createDirectories()
+        sourceDir.resolve("fixture/unloadable/Base.java").writeText(
+            """
+            package fixture.unloadable;
+            public class Base<T> {}
+            """.trimIndent()
+        )
+        sourceDir.resolve("fixture/unloadable/Ghost.java").writeText(
+            """
+            package fixture.unloadable;
+            public class Ghost {}
+            """.trimIndent()
+        )
+        sourceDir.resolve("fixture/unloadable/Holder.java").writeText(
+            """
+            package fixture.unloadable;
+            public class Holder extends Base<Ghost> {}
+            """.trimIndent()
+        )
+        val compiler = javax.tools.ToolProvider.getSystemJavaCompiler()
+        assertNotNull(compiler, "当前环境未提供 JavaCompiler")
+        val result = compiler.run(
+            null, null, null,
+            "-d", classesDir.toString(),
+            sourceDir.resolve("fixture/unloadable/Base.java").toString(),
+            sourceDir.resolve("fixture/unloadable/Ghost.java").toString(),
+            sourceDir.resolve("fixture/unloadable/Holder.java").toString(),
+        )
+        assertEquals(0, result, "夹具编译应当成功")
+
+        // 编译完后删掉 Ghost 的 class，模拟「运行时不可解析」的多版本类
+        Files.deleteIfExists(classesDir.resolve("fixture/unloadable/Ghost.class"))
+
+        // 分析必须正常返回，而不是抛 ClassNotFoundException 中断构建
+        val index = BytecodeBeanIndexBuilder.build(listOf(classesDir), emptyList())
+        assertNotNull(index, "类无法解析时仍须产出索引，不得中断")
+    }
 }
