@@ -4,6 +4,29 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.1] - 2026-10-23
+
+### 修复
+
+- **`analyzeTaboolibIocBeans` 因依赖类无法加载而中断构建**：解析注入点泛型元数据时会用
+  `Class.forName` 加载依赖类，而 `ClassNotFoundException` **不是** `LinkageError` 的子类
+  （两者互不相干），此前未被 `safelyResolveMetadata` 捕获，直接穿透导致整个任务失败、构建中断。
+  真机可复现：reactor-core 的 `BoundedElasticThreadPerTaskScheduler$SchedulerTask` 只存在于
+  多版本 JAR 的 `META-INF/versions/21/` 下，在 JVM 17 运行时用普通 `Class.forName` 根本看不到，
+  于是构建在 `:analyzeTaboolibIocBeans` 阶段报 `ClassNotFoundException`。这类类只参与元数据比对，
+  取不到时按「未知类型」回退即可，不应中断分析；现补上 `ClassNotFoundException` 捕获。
+
+### 变更
+
+- **发版工作流接入远端 Maven 发布**：`release.yml` 新增发布步骤，凭据经仓库密钥
+  `WCPE_MAVEN_USERNAME` / `WCPE_MAVEN_PASSWORD` 注入为 Gradle 属性（构建脚本用 `findProperty`
+  读取，**裸环境变量它看不到**，照写会静默回退成空串、以匿名凭据发布），并在缺失时显式报错中止。
+  该步骤刻意排在产物校验**之后**：`maven-releases` 是不可变仓库，先发布再校验会让空壳 jar
+  在校验失败前就被推上去，只能改版本号补救。
+- **`mc-testkit` 0.8.0 → 0.15.0**：新版要求 JVM 17（旧版要求 21），本仓库构建与整套集成测试
+  因此可在 JDK 17 下跑通。CI 仍同时安装 17 与 21 —— 21 用于覆盖更高版本的运行时兼容性，
+  不是硬性要求。
+
 ## [0.2.0] - 2026-10-13
 
 ### 新增

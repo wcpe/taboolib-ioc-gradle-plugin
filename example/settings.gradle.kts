@@ -3,7 +3,7 @@ pluginManagement {
     repositories {
         // 顺序敏感（本机代理环境实测结论）：
         // - mavenLocal **必须**前置：插件解析按仓库顺序首个命中即止，而 example 固定声明
-        //   version "0.2.0" 且该版本已发布到 maven-releases。若 releases 排在前面，CI 的
+        //   version "0.2.1" 且该版本已发布到 maven-releases。若 releases 排在前面，CI 的
         //   publishToMavenLocal 与冒烟测试的版本对齐全部空转，验的是**远端已发布插件**而不是
         //   本次构建产物 —— 改坏源码照样全绿。mavenLocal 未命中时会自然回退，不影响首次拉取。
         // - wcpe maven-releases 紧随其后：TabooLib 2.0.38-wcpe.1 只在此仓库，maven-public 不聚合（实测 404）；
@@ -20,7 +20,7 @@ pluginManagement {
     }
 
     plugins {
-        id("top.wcpe.taboolib.ioc") version "0.2.0"
+        id("top.wcpe.taboolib.ioc") version "0.2.1"
     }
 }
 

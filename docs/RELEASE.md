@@ -18,7 +18,7 @@
 修改 `gradle.properties` 中的 `version`：
 
 ```properties
-version=0.2.0
+version=0.2.1
 ```
 
 版本号同时决定远端发布目标：**含 `-SNAPSHOT`** 走
@@ -97,7 +97,7 @@ export ORG_GRADLE_PROJECT_WCPE_MAVEN_PASSWORD=<your-password>
 
 ## 版本号策略
 
-- 开发阶段使用 `-SNAPSHOT` 后缀（如 `0.2.0-SNAPSHOT`）。
+- 开发阶段使用 `-SNAPSHOT` 后缀（如 `0.2.1-SNAPSHOT`）。
 - 正式发布时移除 `-SNAPSHOT` 后缀。
 - 建议插件版本与默认 `iocVersion` 保持同步。
 
