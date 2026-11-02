@@ -231,6 +231,12 @@ class TaboolibIocPlugin : Plugin<Project> {
             task.group = "taboolib ioc"
             task.description = "Builds bean and injection indexes from compiled classes and writes a static diagnosis report."
             task.reportFile.convention(project.layout.buildDirectory.file("reports/taboolib-ioc/static-diagnosis.json"))
+            // 运行期索引写进 Kotlin 资源输出目录：现有打包流程会把它当资源一并收进 jar，
+            // 无需额外 copy 任务。该目录是 java-base 的标准贡献目录之一，对纯 Java 工程也生效
+            //（indexFile 本身 `@Optional`，目录不存在时仅是未产出，不影响构建）。
+            task.indexFile.convention(
+                project.layout.buildDirectory.file("classes/kotlin/main/META-INF/taboolib-ioc/index-v1.txt"),
+            )
             // 工程路径必须在配置阶段固化：执行阶段读 Task.project 会破坏配置缓存。
             task.projectPath.set(project.path)
             task.failOnError.convention(extension.analysisFailOnError)
