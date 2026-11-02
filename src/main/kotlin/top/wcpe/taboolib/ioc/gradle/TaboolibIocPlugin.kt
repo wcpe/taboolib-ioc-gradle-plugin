@@ -33,6 +33,7 @@ class TaboolibIocPlugin : Plugin<Project> {
 
         val resolver = TaboolibIocResolver(project, extension)
         val analysisTask = registerAnalysisTask(project, extension, resolver)
+        attachIndexToJar(project, analysisTask)
         val planTask = registerPlanTask(project, extension)
         val weaveTask = registerWeaveTask(project, extension)
         weaveTask.configure { it.mustRunAfter(analysisTask) }
@@ -237,6 +238,17 @@ class TaboolibIocPlugin : Plugin<Project> {
             task.indexFile.convention(
                 project.layout.buildDirectory.file("classes/kotlin/main/META-INF/taboolib-ioc/index-v1.txt"),
             )
+            // 仅写到 classes 目录还不够：索引要进 jar，得让打包任务知道自己是它的消费者。
+            //
+            // 之前只写了 convention 就收工，后果是 `clean` 之后直接 `:plugin:jar` 拿到的
+            // jar 里索引只有版本行（而且 `--rerun-tasks` 不会补上，因为 jar 不认识这个文件）：
+            // 运行期读到的是一份「有索引但零组件」的空文件，比「没有索引」更危险 ——
+            // 后者会自动回退反射扫描，前者会让容器以为「这个插件没有任何组件」。
+            //
+            // 用 `dependsOn` 而不是 `inputs.file`：索引本就在 main 的输出目录（classes/...）里，
+            // 已随 classesDirs 进入 jar 的内容；这里缺的只是「先跑分析任务」这条顺序边。
+            //
+            // 接线动作放到 `attachIndexToJar`，由 apply() 顶层注册（见调用处）。
             // 工程路径必须在配置阶段固化：执行阶段读 Task.project 会破坏配置缓存。
             task.projectPath.set(project.path)
             task.failOnError.convention(extension.analysisFailOnError)
@@ -544,6 +556,33 @@ class TaboolibIocPlugin : Plugin<Project> {
             ?.toString()
             ?.trim()
             ?.takeUnless { it.isEmpty() }
+    }
+
+    /**
+     * 把「先跑分析任务」这条顺序边接到打包任务上。
+     *
+     * ## 为何不在 `registerAnalysisTask` 里直接接线
+     *
+     * 那里传进去的 `configure` 动作跑在「正在配置 analyze 任务」的上下文里。
+     * 在该上下文里再去 configure 另一个任务（jar），Gradle 会直接报
+     * `NamedDomainObjectProvider.configure(...) cannot be executed in the current context`。
+     * 换成 `projectsEvaluated{}` 也一样：那个回调本身也是在任务配置期才注册的，
+     * 已经赶不上任务图计算。
+     *
+     * 所以只能放在 `apply()` 顶层、任务注册完但配置还未开始的那个时机建立依赖边。
+     *
+     * ## 为何必须建立这条边
+     *
+     * 索引文件写在 `classes/kotlin/main/META-INF/taboolib-ioc/`（main 的输出目录，随
+     * classesDirs 进 jar）。若不管好顺序，`clean` 后直接 `:plugin:jar` 会得到一份
+     * **只有版本行、零组件**的索引。那比「没有索引」更危险：没有索引会自动回退反射扫描，
+     * 而空索引会让容器确信「这个插件没有任何组件」，于是所有注入静默失效。
+     */
+    private fun attachIndexToJar(project: Project, analysisTask: TaskProvider<AnalyzeTaboolibIocBeansTask>) {
+        // 未应用 java 插件的工程没有 jar 任务，直接跳过（本插件可以单独应用于纯分析场景）。
+        project.tasks.withType(Jar::class.java).configureEach { jarTask ->
+            jarTask.dependsOn(analysisTask)
+        }
     }
 
     private fun defaultIocVersion(): String {
