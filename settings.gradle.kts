@@ -9,6 +9,8 @@ pluginManagement {
         maven("https://maven.wcpe.top/repository/maven-releases/")
         maven("https://maven.wcpe.top/repository/maven-public/")
         mavenCentral()
+        // 直接访问 Plugin Portal 的 Maven 仓库，避免 portal 元数据重定向在 CI 网络中解析失败。
+        maven("https://plugins.gradle.org/m2/")
         gradlePluginPortal()
     }
 }
