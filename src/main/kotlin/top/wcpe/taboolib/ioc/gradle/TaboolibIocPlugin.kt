@@ -33,6 +33,7 @@ class TaboolibIocPlugin : Plugin<Project> {
 
         val resolver = TaboolibIocResolver(project, extension)
         val analysisTask = registerAnalysisTask(project, extension, resolver)
+        attachIndexToJar(project, analysisTask)
         val planTask = registerPlanTask(project, extension)
         val weaveTask = registerWeaveTask(project, extension)
         weaveTask.configure { it.mustRunAfter(analysisTask) }
@@ -153,6 +154,7 @@ class TaboolibIocPlugin : Plugin<Project> {
         lines += "[taboolibIocDoctor] autoTakeover = ${extension.autoTakeover.get()}"
         lines += "[taboolibIocDoctor] taboolibApplied = ${resolver.isTaboolibPluginApplied()}"
         lines += "[taboolibIocDoctor] taboolibSubproject = ${resolver.isTaboolibSubproject()}"
+        lines += "[taboolibIocDoctor] taboolibShared = ${resolver.isTaboolibShared()}"
         resolution.onSuccess { configuration ->
             lines += "[taboolibIocDoctor] dependency = ${configuration.dependencySpec.displayName}"
             resolver.resolveTestDependencySpec(configuration.dependencySpec)?.let { testDependencySpec ->
@@ -188,6 +190,7 @@ class TaboolibIocPlugin : Plugin<Project> {
                 task.backendId.set(configuration.backendId)
                 task.taboolibPluginApplied.set(snapshot.taboolibPluginApplied)
                 task.skipBecauseSubproject.set(snapshot.skipBecauseSubproject)
+                task.sharedTabooLib.set(snapshot.sharedTabooLib)
                 task.sourcePackage.set(snapshot.sourcePackage)
                 task.expectedRelocation.set(snapshot.expectedRelocation)
                 // 读不到实际 relocate 时不设置该属性（@Optional），执行阶段据此判定为「尚未生效」。
@@ -231,6 +234,23 @@ class TaboolibIocPlugin : Plugin<Project> {
             task.group = "taboolib ioc"
             task.description = "Builds bean and injection indexes from compiled classes and writes a static diagnosis report."
             task.reportFile.convention(project.layout.buildDirectory.file("reports/taboolib-ioc/static-diagnosis.json"))
+            // 运行期索引写进 Kotlin 资源输出目录：现有打包流程会把它当资源一并收进 jar，
+            // 无需额外 copy 任务。该目录是 java-base 的标准贡献目录之一，对纯 Java 工程也生效
+            //（indexFile 本身 `@Optional`，目录不存在时仅是未产出，不影响构建）。
+            task.indexFile.convention(
+                project.layout.buildDirectory.file("classes/kotlin/main/META-INF/taboolib-ioc/index-v1.txt"),
+            )
+            // 仅写到 classes 目录还不够：索引要进 jar，得让打包任务知道自己是它的消费者。
+            //
+            // 之前只写了 convention 就收工，后果是 `clean` 之后直接 `:plugin:jar` 拿到的
+            // jar 里索引只有版本行（而且 `--rerun-tasks` 不会补上，因为 jar 不认识这个文件）：
+            // 运行期读到的是一份「有索引但零组件」的空文件，比「没有索引」更危险 ——
+            // 后者会自动回退反射扫描，前者会让容器以为「这个插件没有任何组件」。
+            //
+            // 用 `dependsOn` 而不是 `inputs.file`：索引本就在 main 的输出目录（classes/...）里，
+            // 已随 classesDirs 进入 jar 的内容；这里缺的只是「先跑分析任务」这条顺序边。
+            //
+            // 接线动作放到 `attachIndexToJar`，由 apply() 顶层注册（见调用处）。
             // 工程路径必须在配置阶段固化：执行阶段读 Task.project 会破坏配置缓存。
             task.projectPath.set(project.path)
             task.failOnError.convention(extension.analysisFailOnError)
@@ -270,7 +290,7 @@ class TaboolibIocPlugin : Plugin<Project> {
             }
         }
 
-        project.pluginManager.withPlugin(TaboolibIocResolver.TABOOLIB_PLUGIN_ID) {
+        withTaboolibPlugin(project) {
             project.configurations.matching { it.name == TaboolibIocResolver.TABOO_CONFIGURATION_NAME }.all { configuration ->
                 taskProvider.configure { task ->
                     task.dependencyArtifacts.from(configuration)
@@ -367,12 +387,24 @@ class TaboolibIocPlugin : Plugin<Project> {
         }
     }
 
+    private fun withTaboolibPlugin(project: Project, action: () -> Unit) {
+        var invoked = false
+        TaboolibIocResolver.TABOOLIB_PLUGIN_IDS.forEach { pluginId ->
+            project.pluginManager.withPlugin(pluginId) {
+                if (!invoked) {
+                    invoked = true
+                    action()
+                }
+            }
+        }
+    }
+
     private fun registerDependencyHooks(
         project: Project,
         extension: TaboolibIocExtension,
         resolver: TaboolibIocResolver,
     ) {
-        project.pluginManager.withPlugin(TaboolibIocResolver.TABOOLIB_PLUGIN_ID) {
+        withTaboolibPlugin(project) {
             project.configurations.matching { it.name == TaboolibIocResolver.TABOO_CONFIGURATION_NAME }.all { configuration ->
                 configuration.withDependencies {
                     if (!extension.autoTakeover.get()) {
@@ -454,7 +486,7 @@ class TaboolibIocPlugin : Plugin<Project> {
      * 把 `verifyTaboolibIoc` 挂到打包任务（jar / assemble / build）之前。
      *
      * 应用顺序守护：
-     * - 若消费方在 `io.izzel.taboolib` **之后**才 apply 本插件，`afterEvaluate` 中
+     * - 若消费方在任一受支持的 TabooLib 插件 **之后**才 apply 本插件，`afterEvaluate` 中
      *   taboolib 的 relocate 可能尚未写回、或本插件的配置回调晚于打包任务注册时机，
      *   此时 verify 会因「relocate 未生效」误报失败。
      * - 因此这里不硬绑定任务依赖，而是通过 [project.afterEvaluate] 里的
@@ -504,7 +536,7 @@ class TaboolibIocPlugin : Plugin<Project> {
             return false
         }
         // 未应用 taboolib 插件时接管无法完成，交由 verify 内部给出明确错误。
-        if (!project.pluginManager.hasPlugin(TaboolibIocResolver.TABOOLIB_PLUGIN_ID)) {
+        if (!TaboolibIocResolver.TABOOLIB_PLUGIN_IDS.any(project.pluginManager::hasPlugin)) {
             return true
         }
         val resolver = TaboolibIocResolver(project, extension)
@@ -538,6 +570,33 @@ class TaboolibIocPlugin : Plugin<Project> {
             ?.toString()
             ?.trim()
             ?.takeUnless { it.isEmpty() }
+    }
+
+    /**
+     * 把「先跑分析任务」这条顺序边接到打包任务上。
+     *
+     * ## 为何不在 `registerAnalysisTask` 里直接接线
+     *
+     * 那里传进去的 `configure` 动作跑在「正在配置 analyze 任务」的上下文里。
+     * 在该上下文里再去 configure 另一个任务（jar），Gradle 会直接报
+     * `NamedDomainObjectProvider.configure(...) cannot be executed in the current context`。
+     * 换成 `projectsEvaluated{}` 也一样：那个回调本身也是在任务配置期才注册的，
+     * 已经赶不上任务图计算。
+     *
+     * 所以只能放在 `apply()` 顶层、任务注册完但配置还未开始的那个时机建立依赖边。
+     *
+     * ## 为何必须建立这条边
+     *
+     * 索引文件写在 `classes/kotlin/main/META-INF/taboolib-ioc/`（main 的输出目录，随
+     * classesDirs 进 jar）。若不管好顺序，`clean` 后直接 `:plugin:jar` 会得到一份
+     * **只有版本行、零组件**的索引。那比「没有索引」更危险：没有索引会自动回退反射扫描，
+     * 而空索引会让容器确信「这个插件没有任何组件」，于是所有注入静默失效。
+     */
+    private fun attachIndexToJar(project: Project, analysisTask: TaskProvider<AnalyzeTaboolibIocBeansTask>) {
+        // 未应用 java 插件的工程没有 jar 任务，直接跳过（本插件可以单独应用于纯分析场景）。
+        project.tasks.withType(Jar::class.java).configureEach { jarTask ->
+            jarTask.dependsOn(analysisTask)
+        }
     }
 
     private fun defaultIocVersion(): String {

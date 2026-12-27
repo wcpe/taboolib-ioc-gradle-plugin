@@ -12,7 +12,7 @@ import top.wcpe.taboolib.ioc.gradle.model.ResolvedIocConfiguration
  * 任务状态无法序列化，配置缓存无法存储）。
  */
 internal data class BackendVerificationInput(
-    /** 当前工程是否已应用 `io.izzel.taboolib`。 */
+    /** 当前工程是否已应用受支持的 TabooLib Gradle 插件 ID。 */
     val taboolibPluginApplied: Boolean,
     /** 当前工程是否因 `taboolib.subproject=true` 被跳过接管。 */
     val skipBecauseSubproject: Boolean,
@@ -22,6 +22,8 @@ internal data class BackendVerificationInput(
     val expectedRelocation: String,
     /** 配置阶段实际读到的 relocate 目标包名，缺失时为 null。 */
     val actualRelocation: String?,
+    /** TabooLib 框架是否由外部 Provider 共享；IoC runtime 仍应属于当前消费者。 */
+    val sharedTabooLib: Boolean = false,
 )
 
 /**
@@ -41,5 +43,6 @@ internal fun collectBackendVerification(
         sourcePackage = configuration.sourcePackage,
         expectedRelocation = configuration.targetPackage.relocationTarget,
         actualRelocation = resolver.readExistingRelocations()[configuration.sourcePackage],
+        sharedTabooLib = configuration.sharedTabooLib,
     )
 }

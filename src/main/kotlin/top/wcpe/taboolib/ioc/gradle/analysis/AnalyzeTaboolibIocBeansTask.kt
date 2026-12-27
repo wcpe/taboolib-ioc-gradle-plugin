@@ -122,6 +122,16 @@ abstract class AnalyzeTaboolibIocBeansTask : DefaultTask() {
     @get:OutputFile
     abstract val reportFile: RegularFileProperty
 
+    /**
+     * 运行期 IoC 索引的输出位置（会被打进消费者 jar 的 `META-INF/taboolib-ioc/`）。
+     *
+     * 与诊断报告分开：报告是给人看的、可随时变；索引是给运行期读的、格式受版本约束。
+     * 可空：老工程或未配置时不产出，运行期会自动回退到反射扫描。
+     */
+    @get:OutputFile
+    @get:Optional
+    abstract val indexFile: RegularFileProperty
+
     @TaskAction
     fun generateReport() {
         val weavingEnabled = weaving.getOrElse(false)
@@ -182,6 +192,14 @@ abstract class AnalyzeTaboolibIocBeansTask : DefaultTask() {
 
         val outputFile = reportFile.get().asFile.toPath()
         StaticAnalysisJsonWriter.write(report, outputFile)
+
+        // 写出运行期索引：消费方插件靠它实现“零成员枚举”（不再调 declaredMethods 等）。
+        // 写失败不得影响诊断：索引缺失时运行期会自动回退到反射扫描。
+        indexFile.orNull?.asFile?.toPath()?.let { indexPath ->
+            runCatching { IocIndexWriter.write(index, indexPath) }
+                .onSuccess { logger.lifecycle("[analyzeTaboolibIocBeans] iocIndex=$it") }
+                .onFailure { logger.warn("[taboolibIoc] 写出 IoC 索引失败（运行期将回退反射扫描）：${it.message}") }
+        }
 
         // 第三类「结论变化」出口：可见性受限（`taboolib.subproject = true`）把依赖可见性诊断由 ERROR 降为 WARNING。
         // 与上面两处同类，必须给出摘要——否则用户只看到 warnings 计数变了、构建不再拦截，却无从知道原因。

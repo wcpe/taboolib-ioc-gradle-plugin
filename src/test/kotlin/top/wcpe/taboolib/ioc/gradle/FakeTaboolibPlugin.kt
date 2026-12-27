@@ -44,4 +44,5 @@ open class FakeTaboolibExtension {
 
 open class FakeTaboolibEnv {
     var group: String? = null
+    var sharedTabooLib: Boolean = false
 }

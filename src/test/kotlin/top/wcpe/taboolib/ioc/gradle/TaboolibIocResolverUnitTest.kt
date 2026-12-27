@@ -191,6 +191,44 @@ class TaboolibIocResolverUnitTest {
     }
 
     @Test
+    fun recognizesCurrentTaboolibPluginId() {
+        val project = buildProject("resolver-current-taboolib-plugin")
+        project.pluginManager.apply(TaboolibIocResolver.TABOOLIB_PLUGIN_ID)
+
+        val resolver = TaboolibIocResolver(project, createExtension(project))
+
+        assertTrue(resolver.isTaboolibPluginApplied())
+    }
+
+    @Test
+    fun recognizesLegacyTaboolibPluginId() {
+        val project = buildProject("resolver-legacy-taboolib-plugin")
+        project.pluginManager.apply(TaboolibIocResolver.LEGACY_TABOOLIB_PLUGIN_ID)
+
+        val resolver = TaboolibIocResolver(project, createExtension(project))
+
+        assertTrue(resolver.isTaboolibPluginApplied())
+    }
+
+    @Test
+    fun readsSharedTaboolibFlagFromEnv() {
+        val project: Project = buildProject("resolver-shared-taboolib")
+        project.group = "com.example.shared"
+        val extension = createExtension(project)
+        project.extensions.add(
+            "taboolib",
+            FakeTaboolibExtension().apply {
+                env.sharedTabooLib = true
+            },
+        )
+
+        val resolved = TaboolibIocResolver(project, extension).resolve()
+
+        assertTrue(resolved.sharedTabooLib)
+        assertTrue(TaboolibIocResolver(project, extension).isTaboolibShared())
+    }
+
+    @Test
     fun returnsEmptyRelocationsWhenTaboolibExtensionIsMissing() {
         val project = buildProject("resolver-empty-relocations")
         val extension = createExtension(project)
@@ -217,7 +255,9 @@ class TaboolibIocResolverUnitTest {
 
     private data class FakeTaboolibEnv(
         val group: String? = null,
-    )
+    ) {
+        var sharedTabooLib: Boolean = false
+    }
 
     private data class FakeTaboolibExtension(
         val subproject: Boolean = false,
