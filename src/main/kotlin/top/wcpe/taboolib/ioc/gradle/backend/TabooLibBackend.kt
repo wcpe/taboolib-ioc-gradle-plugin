@@ -272,6 +272,13 @@ internal object TabooLibBackend : PackagingBackend {
      * 此前按包段边界（`"."`）判定 → 静态报「无冲突」但引擎实际越界替换（漏报）。
      * 现改为裸前缀判定，并专门覆盖 `<source>x` 这种「source 是其前缀的兄弟包」情况。
      */
+    // 保留三参数重载，兼容已有反射测试和内部扩展点；共享模式由四参数重载显式传入。
+    private fun findRelocationConflict(
+        existingRelocations: Map<String, String>,
+        source: String,
+        target: String,
+    ): String? = findRelocationConflict(existingRelocations, source, target, sharedTabooLib = false)
+
     private fun findRelocationConflict(
         existingRelocations: Map<String, String>,
         source: String,
