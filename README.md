@@ -6,7 +6,7 @@
 [![JDK](https://img.shields.io/badge/JDK-17%20toolchain-blue.svg)](#环境要求)
 [![Gradle](https://img.shields.io/badge/Gradle-8.9%20~%208.14.4-blue.svg)](#环境要求)
 
-一个面向 `io.izzel.taboolib` 的辅助 Gradle 插件，用来把 `top.wcpe.taboolib.ioc:taboolib-ioc` 自动打入 consumer 产物，并自动追加 `top.wcpe.taboolib.ioc -> <目标包>.ioc` 的 relocate 规则。
+一个面向 TabooLib Gradle 插件的辅助工具，兼容 `top.wcpe.taboolib` 与 `io.izzel.taboolib` 两个插件 ID，用来把 `top.wcpe.taboolib.ioc:taboolib-ioc` 自动打入 consumer 产物，并自动追加 `top.wcpe.taboolib.ioc -> <目标包>.ioc` 的 relocate 规则。
 
 ## 目录
 
@@ -33,7 +33,7 @@
 - 自动向 `taboo` 配置注入 IoC 依赖。
 - 自动推导目标包并追加 IoC relocate。
 - 支持本仓库联调时改用 `project(':ioc-lib')` 之类的本地项目依赖。
-- 对缺失 `io.izzel.taboolib`、目标包无法推导、手写 relocate 冲突等场景给出明确诊断。
+- 对缺失 TabooLib 插件、目标包无法推导、手写 relocate 冲突等场景给出明确诊断。
 - 编译时静态分析：检测缺失 Bean、类型不兼容、多个 `@Primary` 等注入问题。
 - 支持 `@Service`、`@Repository`、`@Controller`、`@Aspect` 注解识别（等同 `@Component`）。
 - 预留 `StandaloneBackend` 扩展位，但当前版本只实现 `TABOOLIB` 后端。
@@ -56,7 +56,7 @@
 
 当前限制：
 
-- **Gradle 9 尚未声明支持。** 真实 `io.izzel.taboolib` 在更高版本 Gradle 上仍可能出现上游弃用 API 警告或不兼容行为。
+- **Gradle 9 尚未声明支持。** TabooLib 上游插件在更高版本 Gradle 上仍可能出现弃用 API 警告或不兼容行为。
 - `StandaloneBackend` 只保留扩展边界，当前不能独立完成打包与 relocate。
 
 ## 插件 ID
@@ -64,12 +64,12 @@
 ```groovy
 plugins {
     id 'io.izzel.taboolib' version '2.0.38-wcpe.1'
-    id 'top.wcpe.taboolib.ioc' version '0.2.1'
+    id 'top.wcpe.taboolib.ioc' version '0.2.2'
 }
 ```
 
 > **必要前置：仓库声明。** 插件为 Plugin Marker 发布的 `top.wcpe.taboolib.ioc` 在官方 Gradle Plugin Portal 上**尚未上架**，
-> 上述 `plugins { id ... version ... }` 片段**单独照抄会失败**（`Plugin [id: 'top.wcpe.taboolib.ioc', version: '0.2.1'] was not found`）。
+> 上述 `plugins { id ... version ... }` 片段**单独照抄会失败**（`Plugin [id: 'top.wcpe.taboolib.ioc', version: '0.2.2'] was not found`）。
 > 必须在 `settings.gradle` / `settings.gradle.kts` 的 `pluginManagement { repositories { ... } }` 中声明自建 Maven
 > `https://maven.wcpe.top/repository/maven-releases/`（仓库内 `example/settings.gradle.kts` 即为此写法）：
 
@@ -87,7 +87,7 @@ pluginManagement {
     }
 
     plugins {
-        id("top.wcpe.taboolib.ioc") version "0.2.1"
+        id("top.wcpe.taboolib.ioc") version "0.2.2"
     }
 }
 ```
@@ -106,13 +106,15 @@ pluginManagement {
     }
 
     plugins {
-        id 'top.wcpe.taboolib.ioc' version '0.2.1'
+        id 'top.wcpe.taboolib.ioc' version '0.2.2'
     }
 }
 ```
 
 `pluginManagement.repositories` 的顺序与 `example/settings.gradle.kts` 保持一致，其中 **`mavenLocal()` 必须前置** —— example 声明的插件版本已发布到 `maven-releases`，插件解析按仓库顺序首个命中即止，若 releases 排在前面，验的就是远端已发布插件而不是本次构建产物：wcpe 镜像为部分镜像，
-`maven-releases` 必须前置，否则 `io.izzel.taboolib` 等坐标可能解析失败。
+`maven-releases` 必须前置，否则 TabooLib 等坐标可能解析失败。
+
+插件接入同时支持新的 `top.wcpe.taboolib` ID 与兼容旧工程的 `io.izzel.taboolib` ID。两者只能按项目实际使用的 TabooLib 插件选择其一，IoC 插件会自动识别已应用的 ID。
 
 ## 最小接入
 
@@ -148,7 +150,7 @@ Kotlin DSL：
 plugins {
     kotlin("jvm") version "1.9.25"
     id("io.izzel.taboolib") version "2.0.38-wcpe.1"
-    id("top.wcpe.taboolib.ioc") version "0.2.1"
+    id("top.wcpe.taboolib.ioc") version "0.2.2"
 }
 
 group = "com.example.demo"
@@ -483,7 +485,7 @@ public synthetic String greet$ioc$original(String name) { /* 原方法体原样�
 
 当前限制：
 
-- Gradle 9 尚未声明支持。真实 `io.izzel.taboolib` 在更高版本 Gradle 上仍可能出现上游弃用 API 警告或不兼容行为。
+- Gradle 9 尚未声明支持。TabooLib Gradle 插件在更高版本 Gradle 上仍可能出现上游弃用 API 警告或不兼容行为。
 - `StandaloneBackend` 只保留扩展边界，当前不能独立完成打包与 relocate。
 - 如果要扩展到更多 `io.izzel.taboolib` 版本，建议把 `example` 联调构建纳入 CI 做版本矩阵验证。
 

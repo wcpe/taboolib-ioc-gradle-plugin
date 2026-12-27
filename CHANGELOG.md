@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.2.2] - 2026-12-27
+
+### 修复
+
+- **兼容新的 TabooLib Gradle 插件 ID**：自动接管、依赖钩子、relocate 校验和诊断任务现在同时识别
+  `top.wcpe.taboolib` 与旧的 `io.izzel.taboolib`。已补充两个 ID 的回归测试，避免已发布插件继续把新工程误判为未应用 TabooLib。
+
+### 变更
+
+- **保留 Bean 静态分析**：旧 ID 校验不再要求下游关闭 `verifyTaboolibIoc`，静态 Bean 分析与打包接管可以同时运行。
+- **支持共享 TabooLib 框架的 IoC 隔离校验**：`sharedTabooLib=true` 时，IoC runtime 仍由每个消费者独立嵌入并 relocate，目标包不能占用 `taboolib.*` 框架命名空间，也不能与已有 IoC relocate 目标重复。
+
 ## [0.2.1] - 2026-10-23
 
 ### 修复

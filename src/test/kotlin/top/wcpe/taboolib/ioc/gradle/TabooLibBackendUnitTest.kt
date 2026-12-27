@@ -30,7 +30,7 @@ class TabooLibBackendUnitTest {
         val result = TabooLibBackend.configure(project, resolver, moduleConfiguration())
 
         assertFalse(result.configured)
-        assertContains(result.message, "未应用 io.izzel.taboolib")
+        assertContains(result.message, "未应用 io.izzel.taboolib 或 top.wcpe.taboolib")
     }
 
     @Test
@@ -110,6 +110,36 @@ class TabooLibBackendUnitTest {
     }
 
     @Test
+    fun sharedModeRejectsManualRelocationWithSameTarget() {
+        val project = buildProject("backend-shared-target-conflict")
+        applyFakeTaboolib(project)
+        val resolver = createResolver(project)
+        val extension = project.extensions.getByName("taboolib") as FakeTaboolibExtension
+        extension.env.sharedTabooLib = true
+        extension.relocation["com.example.other"] = "com.example.demo.ioc"
+
+        val error = assertFailsWith<TaboolibIocConfigurationException> {
+            TabooLibBackend.configure(project, resolver, moduleConfiguration(sharedTabooLib = true))
+        }
+
+        assertContains(error.message ?: "", "共享 TabooLib 模式下检测到重复的 IoC relocate 目标")
+    }
+
+    @Test
+    fun nonSharedModeKeepsManualSameTargetCompatibility() {
+        val project = buildProject("backend-non-shared-target-compatibility")
+        applyFakeTaboolib(project)
+        val resolver = createResolver(project)
+        val extension = project.extensions.getByName("taboolib") as FakeTaboolibExtension
+        extension.relocation["com.example.other"] = "com.example.demo.ioc"
+
+        val result = TabooLibBackend.configure(project, resolver, moduleConfiguration())
+
+        assertTrue(result.configured)
+        assertEquals("com.example.demo.ioc", extension.relocation[TaboolibIocResolver.SOURCE_PACKAGE])
+    }
+
+    @Test
     fun ensureDependencyAddsAndDeduplicatesExternalDependency() {
         val project = buildProject("backend-module-dependency")
         val tabooConfiguration = project.configurations.create(TaboolibIocResolver.TABOO_CONFIGURATION_NAME)
@@ -140,6 +170,31 @@ class TabooLibBackendUnitTest {
         }
 
         assertContains(error.message ?: "", "重复的 IoC 模块依赖")
+    }
+
+    @Test
+    fun sharedModeKeepsIocRuntimeOnTabooWithoutAddingProviderDependency() {
+        val project = buildProject("backend-shared-runtime-dependency")
+        val tabooConfiguration = project.configurations.create(TaboolibIocResolver.TABOO_CONFIGURATION_NAME)
+        val extension = project.extensions.create("taboolib", FakeTaboolibExtension::class.java)
+        extension.env.sharedTabooLib = true
+        val resolver = createResolver(project)
+        val dependencySpec = ModuleDependencySpec(
+            TaboolibIocResolver.DEFAULT_IOC_GROUP,
+            TaboolibIocResolver.DEFAULT_IOC_ARTIFACT,
+            TaboolibIocResolver.DEFAULT_IOC_VERSION,
+        )
+
+        // 与实际插件的 withDependencies 钩子使用同一个 ensureDependency 入口，
+        // 确保共享框架不改变 IoC runtime 的嵌入配置，也不把 Provider 坐标混入 taboo。
+        TabooLibBackend.ensureDependency(project, tabooConfiguration, dependencySpec)
+
+        val dependencies = tabooConfiguration.dependencies.filterIsInstance<ExternalDependency>()
+        assertEquals(1, dependencies.size)
+        assertEquals(dependencySpec.group, dependencies.single().group)
+        assertEquals(dependencySpec.name, dependencies.single().name)
+        assertFalse(dependencies.any { it.name.equals("TabooLib", ignoreCase = true) })
+        assertTrue(resolver.isTaboolibShared())
     }
 
     @Test
@@ -287,7 +342,10 @@ class TabooLibBackendUnitTest {
         return TaboolibIocResolver(project, extension)
     }
 
-    private fun moduleConfiguration(skipBecauseSubproject: Boolean = false): ResolvedIocConfiguration {
+    private fun moduleConfiguration(
+        skipBecauseSubproject: Boolean = false,
+        sharedTabooLib: Boolean = false,
+    ): ResolvedIocConfiguration {
         return ResolvedIocConfiguration(
             backendId = PackagingBackendId.TABOOLIB,
             sourcePackage = TaboolibIocResolver.SOURCE_PACKAGE,
@@ -298,6 +356,7 @@ class TabooLibBackendUnitTest {
                 TaboolibIocResolver.DEFAULT_IOC_VERSION,
             ),
             skipBecauseSubproject = skipBecauseSubproject,
+            sharedTabooLib = sharedTabooLib,
         )
     }
 

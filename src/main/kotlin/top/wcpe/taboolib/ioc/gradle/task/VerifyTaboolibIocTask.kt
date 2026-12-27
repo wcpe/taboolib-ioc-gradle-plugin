@@ -51,7 +51,7 @@ abstract class VerifyTaboolibIocTask : DefaultTask() {
     @get:Optional
     abstract val skipBecauseSubproject: Property<Boolean>
 
-    /** 当前工程是否已应用 `io.izzel.taboolib`。 */
+    /** 当前工程是否已应用受支持的 TabooLib Gradle 插件 ID。 */
     @get:Input
     @get:Optional
     abstract val taboolibPluginApplied: Property<Boolean>
@@ -70,6 +70,11 @@ abstract class VerifyTaboolibIocTask : DefaultTask() {
     @get:Input
     @get:Optional
     abstract val actualRelocation: Property<String>
+
+    /** TabooLib 框架是否由外部 Provider 共享；IoC runtime 仍需嵌入当前消费者。 */
+    @get:Input
+    @get:Optional
+    abstract val sharedTabooLib: Property<Boolean>
 
     @TaskAction
     fun verify() {
@@ -102,6 +107,9 @@ abstract class VerifyTaboolibIocTask : DefaultTask() {
             PackagingBackendId.TABOOLIB -> TabooLibBackend
             PackagingBackendId.STANDALONE -> StandaloneBackend
         }
+        if (sharedTabooLib.getOrElse(false)) {
+            logger.lifecycle("sharedTabooLib=true：仅共享 TabooLib 框架，IoC runtime 必须保留在当前消费者并完成独立 relocate。")
+        }
         backend.verify(
             BackendVerificationInput(
                 taboolibPluginApplied = taboolibPluginApplied.getOrElse(false),
@@ -109,6 +117,7 @@ abstract class VerifyTaboolibIocTask : DefaultTask() {
                 sourcePackage = sourcePackage.getOrElse("<unknown>"),
                 expectedRelocation = expectedRelocation.getOrElse("<unknown>"),
                 actualRelocation = actualRelocation.orNull,
+                sharedTabooLib = sharedTabooLib.getOrElse(false),
             ),
         )
     }

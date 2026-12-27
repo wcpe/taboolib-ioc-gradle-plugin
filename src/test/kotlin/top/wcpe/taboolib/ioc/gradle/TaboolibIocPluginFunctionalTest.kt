@@ -77,7 +77,7 @@ class TaboolibIocPluginFunctionalTest {
         )
 
         val result = project.build(":consumer:jar", expectFailure = true)
-        assertContains(result.output, "当前工程未应用 io.izzel.taboolib")
+        assertContains(result.output, "当前工程未应用 io.izzel.taboolib 或 top.wcpe.taboolib")
     }
 
     @Test

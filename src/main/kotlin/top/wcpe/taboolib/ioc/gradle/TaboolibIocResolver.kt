@@ -21,16 +21,30 @@ internal class TaboolibIocResolver(
             targetPackage = resolveTargetPackage(),
             dependencySpec = resolveDependencySpec(),
             skipBecauseSubproject = isTaboolibSubproject(),
+            sharedTabooLib = isTaboolibShared(),
         )
     }
 
     fun isTaboolibPluginApplied(): Boolean {
-        return project.pluginManager.hasPlugin(TABOOLIB_PLUGIN_ID)
+        return TABOOLIB_PLUGIN_IDS.any(project.pluginManager::hasPlugin)
     }
 
     fun isTaboolibSubproject(): Boolean {
         val extensionObject = locateTaboolibExtension() ?: return false
         return ReflectionSupport.readProperty(extensionObject, "subproject") as? Boolean ?: false
+    }
+
+    /**
+     * 读取 TabooLib 的共享框架开关。
+     *
+     * 共享只针对 `taboolib.*` 框架类；IoC runtime 不属于共享 Provider，仍需通过
+     * `taboo` 配置内嵌到每个消费者并由各自的 relocation 隔离。读取失败时按非共享处理，
+     * 以兼容旧版 TabooLib 扩展。
+     */
+    fun isTaboolibShared(): Boolean {
+        val extensionObject = locateTaboolibExtension() ?: return false
+        val env = ReflectionSupport.readProperty(extensionObject, "env") ?: return false
+        return ReflectionSupport.readProperty(env, "sharedTabooLib") as? Boolean ?: false
     }
 
     fun locateTaboolibExtension(): Any? {
@@ -146,7 +160,10 @@ internal class TaboolibIocResolver(
         const val TABOO_CONFIGURATION_NAME = "taboo"
         const val TABOOLIB_ENV_GROUP_PROPERTY = "taboolib.env.group"
         const val TABOOLIB_EXTENSION_NAME = "taboolib"
-        const val TABOOLIB_PLUGIN_ID = "io.izzel.taboolib"
+        const val TABOOLIB_PLUGIN_ID = "top.wcpe.taboolib"
+        const val LEGACY_TABOOLIB_PLUGIN_ID = "io.izzel.taboolib"
+        val TABOOLIB_PLUGIN_IDS = listOf(TABOOLIB_PLUGIN_ID, LEGACY_TABOOLIB_PLUGIN_ID)
+        const val TABOOLIB_PLUGIN_IDS_DISPLAY = "io.izzel.taboolib 或 top.wcpe.taboolib"
 
         private val PACKAGE_REGEX = Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*")
     }

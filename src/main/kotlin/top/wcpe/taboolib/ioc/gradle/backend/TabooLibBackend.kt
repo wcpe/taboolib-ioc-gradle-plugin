@@ -23,7 +23,7 @@ internal object TabooLibBackend : PackagingBackend {
         if (!resolver.isTaboolibPluginApplied()) {
             return BackendConfigurationResult(
                 configured = false,
-                message = "当前工程未应用 io.izzel.taboolib。请先 apply io.izzel.taboolib，再启用 Taboolib IoC 自动接管。",
+                message = "当前工程未应用 ${TaboolibIocResolver.TABOOLIB_PLUGIN_IDS_DISPLAY}。请先 apply 其中一个受支持的 TabooLib Gradle 插件，再启用 Taboolib IoC 自动接管。",
             )
         }
 
@@ -37,12 +37,12 @@ internal object TabooLibBackend : PackagingBackend {
         val tabooConfiguration = resolver.locateTabooConfiguration()
             ?: return BackendConfigurationResult(
                 configured = false,
-                message = "已应用 io.izzel.taboolib，但未找到 taboo 配置。请确认使用的是受支持的 TabooLib Gradle 插件版本。",
+                message = "已应用 ${TaboolibIocResolver.TABOOLIB_PLUGIN_IDS_DISPLAY}，但未找到 taboo 配置。请确认使用的是受支持的 TabooLib Gradle 插件版本。",
             )
         val taboolibExtension = resolver.locateTaboolibExtension()
             ?: return BackendConfigurationResult(
                 configured = false,
-                message = "已应用 io.izzel.taboolib，但未找到 taboolib 扩展对象。请确认插件应用顺序与版本。",
+                message = "已应用 ${TaboolibIocResolver.TABOOLIB_PLUGIN_IDS_DISPLAY}，但未找到 taboolib 扩展对象。请确认插件应用顺序与版本。",
             )
 
         ensureRelocation(taboolibExtension, resolver, configuration)
@@ -63,12 +63,21 @@ internal object TabooLibBackend : PackagingBackend {
     override fun verify(input: BackendVerificationInput) {
         if (!input.taboolibPluginApplied) {
             throw TaboolibIocConfigurationException(
-                "当前工程未应用 io.izzel.taboolib，无法完成 IoC 打包接管。请先 apply io.izzel.taboolib。",
+                "当前工程未应用 ${TaboolibIocResolver.TABOOLIB_PLUGIN_IDS_DISPLAY}，无法完成 IoC 打包接管。请先 apply 其中一个受支持的 TabooLib Gradle 插件。",
             )
         }
         // 子模块跳过接管属于预期行为，直接通过；跳过日志由校验任务负责输出。
         if (input.skipBecauseSubproject) {
             return
+        }
+
+        val namespaceConflict = findSharedRelocationNamespaceConflict(
+            source = input.sourcePackage,
+            target = input.expectedRelocation,
+            sharedTabooLib = input.sharedTabooLib,
+        )
+        if (namespaceConflict != null) {
+            throw TaboolibIocConfigurationException(namespaceConflict)
         }
 
         if (input.actualRelocation != input.expectedRelocation) {
@@ -126,7 +135,21 @@ internal object TabooLibBackend : PackagingBackend {
         val target = configuration.targetPackage.relocationTarget
         val existingRelocations = resolver.readExistingRelocations()
 
-        val conflict = findRelocationConflict(existingRelocations, source, target)
+        val namespaceConflict = findSharedRelocationNamespaceConflict(
+            source = source,
+            target = target,
+            sharedTabooLib = configuration.sharedTabooLib,
+        )
+        if (namespaceConflict != null) {
+            throw TaboolibIocConfigurationException(namespaceConflict)
+        }
+
+        val conflict = findRelocationConflict(
+            existingRelocations = existingRelocations,
+            source = source,
+            target = target,
+            sharedTabooLib = configuration.sharedTabooLib,
+        )
         if (conflict != null) {
             throw TaboolibIocConfigurationException(conflict)
         }
@@ -217,6 +240,30 @@ internal object TabooLibBackend : PackagingBackend {
     }
 
     /**
+     * 共享框架下，IOC 的私有目标包不能占用裸 TabooLib 框架命名空间，也不能与源包互相包含。
+     * 共享 Provider 使用 `taboolib.*`，而 IOC runtime 必须留在消费者自己的类加载器中。
+     */
+    private fun findSharedRelocationNamespaceConflict(
+        source: String,
+        target: String,
+        sharedTabooLib: Boolean,
+    ): String? {
+        if (!sharedTabooLib) {
+            return null
+        }
+        val targetUsesFrameworkNamespace = target == "taboolib" || target.startsWith("taboolib.")
+        val sourceAndTargetOverlap = source == target ||
+            source.startsWith("$target.") || target.startsWith("$source.")
+        if (targetUsesFrameworkNamespace) {
+            return "共享 TabooLib 模式下 IoC relocate 目标不能占用 taboolib.* 框架命名空间：$target。请为插件使用独立业务包。"
+        }
+        if (sourceAndTargetOverlap) {
+            return "共享 TabooLib 模式下 IoC 源包与目标包不能互相包含：$source -> $target。请使用独立业务包作为目标。"
+        }
+        return null
+    }
+
+    /**
      * B-P1-10：relocate 冲突检测必须与 TabooLib 引擎的**裸前缀**语义对齐。
      *
      * 引擎替换是对类名字符串做 `startsWith(source)`（**无包段边界**），因此：
@@ -229,6 +276,7 @@ internal object TabooLibBackend : PackagingBackend {
         existingRelocations: Map<String, String>,
         source: String,
         target: String,
+        sharedTabooLib: Boolean,
     ): String? {
         val exactConflict = existingRelocations[source]
         if (exactConflict != null && exactConflict != target) {
@@ -243,6 +291,20 @@ internal object TabooLibBackend : PackagingBackend {
         if (prefixConflict != null) {
             return "检测到与 IoC 包前缀重叠的手写 relocate：${prefixConflict.key} -> ${prefixConflict.value}，" +
                 "它会影响自动规则 $source -> $target（引擎按裸前缀替换，无包段边界）。请收敛为一套 relocate 规则。"
+        }
+
+        // 共享框架下每个消费者必须拥有唯一的 IoC 目标包。只检查当前工程已有的
+        // 手写规则，不引入跨工程注册表：独立 Gradle 构建本身无法可靠互知目标包，
+        // 跨工程重名由最终产物集合验收负责；非共享模式保持历史兼容语义。
+        if (sharedTabooLib) {
+            val targetConflict = existingRelocations.entries.firstOrNull { (existingSource, existingTarget) ->
+                existingSource != source && existingTarget == target
+            }
+            if (targetConflict != null) {
+                return "共享 TabooLib 模式下检测到重复的 IoC relocate 目标：" +
+                    "手写规则 ${targetConflict.key} -> $target 与自动规则 $source -> $target 冲突。" +
+                    "请为每个插件使用唯一目标包。"
+            }
         }
         return null
     }

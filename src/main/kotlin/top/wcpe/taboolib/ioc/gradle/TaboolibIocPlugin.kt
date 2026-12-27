@@ -154,6 +154,7 @@ class TaboolibIocPlugin : Plugin<Project> {
         lines += "[taboolibIocDoctor] autoTakeover = ${extension.autoTakeover.get()}"
         lines += "[taboolibIocDoctor] taboolibApplied = ${resolver.isTaboolibPluginApplied()}"
         lines += "[taboolibIocDoctor] taboolibSubproject = ${resolver.isTaboolibSubproject()}"
+        lines += "[taboolibIocDoctor] taboolibShared = ${resolver.isTaboolibShared()}"
         resolution.onSuccess { configuration ->
             lines += "[taboolibIocDoctor] dependency = ${configuration.dependencySpec.displayName}"
             resolver.resolveTestDependencySpec(configuration.dependencySpec)?.let { testDependencySpec ->
@@ -189,6 +190,7 @@ class TaboolibIocPlugin : Plugin<Project> {
                 task.backendId.set(configuration.backendId)
                 task.taboolibPluginApplied.set(snapshot.taboolibPluginApplied)
                 task.skipBecauseSubproject.set(snapshot.skipBecauseSubproject)
+                task.sharedTabooLib.set(snapshot.sharedTabooLib)
                 task.sourcePackage.set(snapshot.sourcePackage)
                 task.expectedRelocation.set(snapshot.expectedRelocation)
                 // 读不到实际 relocate 时不设置该属性（@Optional），执行阶段据此判定为「尚未生效」。
@@ -288,7 +290,7 @@ class TaboolibIocPlugin : Plugin<Project> {
             }
         }
 
-        project.pluginManager.withPlugin(TaboolibIocResolver.TABOOLIB_PLUGIN_ID) {
+        withTaboolibPlugin(project) {
             project.configurations.matching { it.name == TaboolibIocResolver.TABOO_CONFIGURATION_NAME }.all { configuration ->
                 taskProvider.configure { task ->
                     task.dependencyArtifacts.from(configuration)
@@ -385,12 +387,24 @@ class TaboolibIocPlugin : Plugin<Project> {
         }
     }
 
+    private fun withTaboolibPlugin(project: Project, action: () -> Unit) {
+        var invoked = false
+        TaboolibIocResolver.TABOOLIB_PLUGIN_IDS.forEach { pluginId ->
+            project.pluginManager.withPlugin(pluginId) {
+                if (!invoked) {
+                    invoked = true
+                    action()
+                }
+            }
+        }
+    }
+
     private fun registerDependencyHooks(
         project: Project,
         extension: TaboolibIocExtension,
         resolver: TaboolibIocResolver,
     ) {
-        project.pluginManager.withPlugin(TaboolibIocResolver.TABOOLIB_PLUGIN_ID) {
+        withTaboolibPlugin(project) {
             project.configurations.matching { it.name == TaboolibIocResolver.TABOO_CONFIGURATION_NAME }.all { configuration ->
                 configuration.withDependencies {
                     if (!extension.autoTakeover.get()) {
@@ -472,7 +486,7 @@ class TaboolibIocPlugin : Plugin<Project> {
      * 把 `verifyTaboolibIoc` 挂到打包任务（jar / assemble / build）之前。
      *
      * 应用顺序守护：
-     * - 若消费方在 `io.izzel.taboolib` **之后**才 apply 本插件，`afterEvaluate` 中
+     * - 若消费方在任一受支持的 TabooLib 插件 **之后**才 apply 本插件，`afterEvaluate` 中
      *   taboolib 的 relocate 可能尚未写回、或本插件的配置回调晚于打包任务注册时机，
      *   此时 verify 会因「relocate 未生效」误报失败。
      * - 因此这里不硬绑定任务依赖，而是通过 [project.afterEvaluate] 里的
@@ -522,7 +536,7 @@ class TaboolibIocPlugin : Plugin<Project> {
             return false
         }
         // 未应用 taboolib 插件时接管无法完成，交由 verify 内部给出明确错误。
-        if (!project.pluginManager.hasPlugin(TaboolibIocResolver.TABOOLIB_PLUGIN_ID)) {
+        if (!TaboolibIocResolver.TABOOLIB_PLUGIN_IDS.any(project.pluginManager::hasPlugin)) {
             return true
         }
         val resolver = TaboolibIocResolver(project, extension)
